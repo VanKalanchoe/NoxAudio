@@ -131,4 +131,18 @@ if(NOXAUDIO_BUILD_TESTS)
                 "$<TARGET_FILE_DIR:NoxAudioTest>"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
+        add_custom_command(TARGET NoxAudioTest POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:NoxAudioTest>/THIRD_PARTY_NOTICES.md"
+        )
+    endif()
+    if(EXISTS "${NOXAUDIO_STEAMAUDIO_DIR}/THIRDPARTY.md")
+        add_custom_command(TARGET NoxAudioTest POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NOXAUDIO_STEAMAUDIO_DIR}/THIRDPARTY.md"
+                "$<TARGET_FILE_DIR:NoxAudioTest>/STEAMAUDIO_THIRDPARTY.md"
+        )
+    endif()
 endif()

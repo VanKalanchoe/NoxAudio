@@ -46,4 +46,4 @@ Aliases `NoxAudio::Core` and `NoxAudio::NoxAudio` are provided. Set `-DNOXAUDIO_
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
