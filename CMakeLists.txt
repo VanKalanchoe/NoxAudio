@@ -22,19 +22,20 @@ option(NOXAUDIO_BUILD_TESTS "Build standalone NoxAudio verification tests" ON)
 # -----------------------------------------------------------------------------
 # Third-Party Dependencies
 # -----------------------------------------------------------------------------
+find_package(Threads REQUIRED)
 find_package(glm CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
 
 # miniaudio (header + stb_vorbis in extras/)
 set(NOXAUDIO_MINIAUDIO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/miniaudio" CACHE PATH "Path to miniaudio")
 if(NOT EXISTS "${NOXAUDIO_MINIAUDIO_DIR}/miniaudio.h")
-    message(FATAL_ERROR "miniaudio not found in '${NOXAUDIO_MINIAUDIO_DIR}'. Run scripts/install_dependencies.bat first.")
+    message(FATAL_ERROR "miniaudio not found in '${NOXAUDIO_MINIAUDIO_DIR}'. Run scripts/install_dependencies.bat (Windows) or scripts/install_dependencies.sh (macOS) first.")
 endif()
 
-# Steam Audio SDK (phonon.h + phonon.lib / phonon.dll)
+# Steam Audio SDK (phonon.h + phonon.lib / phonon.dll / libphonon.dylib)
 set(NOXAUDIO_STEAMAUDIO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendors/steamaudio" CACHE PATH "Path to Steam Audio SDK")
 if(NOT EXISTS "${NOXAUDIO_STEAMAUDIO_DIR}/include/phonon.h")
-    message(FATAL_ERROR "Steam Audio SDK not found in '${NOXAUDIO_STEAMAUDIO_DIR}'. Run scripts/install_dependencies.bat first.")
+    message(FATAL_ERROR "Steam Audio SDK not found in '${NOXAUDIO_STEAMAUDIO_DIR}'. Run scripts/install_dependencies.bat (Windows) or scripts/install_dependencies.sh (macOS) first.")
 endif()
 
 if(WIN32)
@@ -47,7 +48,7 @@ else()
 endif()
 
 if(NOT EXISTS "${NOXAUDIO_PHONON_LIB}")
-    message(FATAL_ERROR "Steam Audio library not found at '${NOXAUDIO_PHONON_LIB}'. Run scripts/install_dependencies.bat first.")
+    message(FATAL_ERROR "Steam Audio library not found at '${NOXAUDIO_PHONON_LIB}'. Run scripts/install_dependencies.bat (Windows) or scripts/install_dependencies.sh (macOS) first.")
 endif()
 
 add_library(SteamAudio::Phonon SHARED IMPORTED)
@@ -102,6 +103,7 @@ target_compile_definitions(NoxAudio
         MA_NO_ENGINE
         MA_NO_NODE_GRAPH
         MA_NO_RESOURCE_MANAGER
+        $<$<BOOL:${APPLE}>:MA_NO_RUNTIME_LINKING>
         $<$<BOOL:${WIN32}>:NOMINMAX>
         $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>
         _CRT_SECURE_NO_WARNINGS
@@ -113,13 +115,25 @@ target_link_libraries(NoxAudio
         SteamAudio::Phonon
     PRIVATE
         yaml-cpp::yaml-cpp
+        Threads::Threads
         $<$<BOOL:${WIN32}>:avrt>
 )
+
+if(APPLE)
+    target_link_libraries(NoxAudio PUBLIC
+        "-framework CoreFoundation"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+    )
+elseif(UNIX)
+    target_link_libraries(NoxAudio PRIVATE dl m)
+endif()
 
 # -----------------------------------------------------------------------------
 # Standalone Verification Tests
 # -----------------------------------------------------------------------------
 if(NOXAUDIO_BUILD_TESTS)
+    enable_testing()
     add_executable(NoxAudioTest tests/NoxAudioTest/main.cpp)
     target_link_libraries(NoxAudioTest PRIVATE NoxAudio::Core)
     target_compile_features(NoxAudioTest PRIVATE cxx_std_20)
@@ -128,6 +142,26 @@ if(NOXAUDIO_BUILD_TESTS)
         add_custom_command(TARGET NoxAudioTest POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${NOXAUDIO_PHONON_DLL}"
+                "$<TARGET_FILE_DIR:NoxAudioTest>"
+        )
+    elseif(APPLE AND EXISTS "${NOXAUDIO_PHONON_LIB}")
+        set_target_properties(NoxAudioTest PROPERTIES
+            BUILD_RPATH "@loader_path;${NOXAUDIO_STEAMAUDIO_DIR}/lib/osx"
+            INSTALL_RPATH "@loader_path"
+        )
+        add_custom_command(TARGET NoxAudioTest POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NOXAUDIO_PHONON_LIB}"
+                "$<TARGET_FILE_DIR:NoxAudioTest>"
+        )
+    elseif(UNIX AND EXISTS "${NOXAUDIO_PHONON_LIB}")
+        set_target_properties(NoxAudioTest PROPERTIES
+            BUILD_RPATH "$ORIGIN;${NOXAUDIO_STEAMAUDIO_DIR}/lib/linux-x64"
+            INSTALL_RPATH "$ORIGIN"
+        )
+        add_custom_command(TARGET NoxAudioTest POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NOXAUDIO_PHONON_LIB}"
                 "$<TARGET_FILE_DIR:NoxAudioTest>"
         )
     endif()
@@ -145,4 +179,6 @@ if(NOXAUDIO_BUILD_TESTS)
                 "$<TARGET_FILE_DIR:NoxAudioTest>/STEAMAUDIO_THIRDPARTY.md"
         )
     endif()
+
+    add_test(NAME NoxAudioTest COMMAND NoxAudioTest)
 endif()
