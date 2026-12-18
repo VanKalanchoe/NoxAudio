@@ -124,6 +124,109 @@ namespace NoxAudio
             b.ToOutput(output, 0, envelope, 2);
         }
 
+        // A stereo Reverb effect node fed by `left` / `right` (pin 0 each), its outputs to the graph's Output. Reverb pins: In Left 0,
+        // In Right 1, then its parameters by name; out Out Left 0, Out Right 1.
+        void ReverbToOutput(GraphBuilder& b, uint32_t left, uint32_t leftPin, uint32_t right, uint32_t rightPin, float decay, float wetDb)
+        {
+            const uint32_t reverb = b.Node("Reverb", { { "Decay Time", decay }, { "Room Size", 0.8f }, { "Wet", wetDb }, { "Dry", 0.0f } });
+            b.Link(left, leftPin, reverb, 0);
+            b.Link(right, rightPin, reverb, 1);
+            b.Link(reverb, 0, b.Graph.OutputNode, 0);
+            b.Link(reverb, 1, b.Graph.OutputNode, 1);
+        }
+
+        // Soft Pad: two saws 8 cents apart and a sine an octave down -> Ladder Filter whose cutoff opens with the ADSR Envelope
+        // (Value -> Map Range 400 - 2600 Hz) -> the envelope -> Velocity -> level -> Chorus -> Reverb. Slow attack and release; the
+        // voice ends when its reverb has died away (no On Finished).
+        void SoftPad(GraphBuilder& b)
+        {
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 220.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t noteOff = b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t detuned = b.Node("Multiply", { { "B", 1.0046f } }); // +8 cents
+            const uint32_t octaveDown = b.Node("Multiply", { { "B", 0.5f } });
+            const uint32_t saw1 = b.Node("Oscillator", { { "Waveform", int32_t(Saw) } });
+            const uint32_t saw2 = b.Node("Oscillator", { { "Waveform", int32_t(Saw) } });
+            const uint32_t sub = b.Node("Oscillator", { { "Waveform", int32_t(Sine) } });
+            const uint32_t saws = b.Node("Add (Audio)");
+            const uint32_t all = b.Node("Add (Audio)");
+            const uint32_t envelope = b.Node("ADSR Envelope", { { "Attack Time", 1.2f }, { "Decay Time", 1.5f }, { "Sustain Level", 0.75f },
+                                                                { "Release Time", 1.4f } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", 400.0f }, { "Out Max", 2600.0f } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.15f } });
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            const uint32_t loudness = b.Node("Gain");
+            const uint32_t level = b.Node("Gain", { { "Gain", 0.12f } });
+            const uint32_t chorus = b.Node("Chorus", { { "Mix", 0.5f } });
+            b.Link(frequency, 0, detuned, 0);
+            b.Link(frequency, 0, octaveDown, 0);
+            b.Link(frequency, 0, saw1, 1);
+            b.Link(detuned, 0, saw2, 1);
+            b.Link(octaveDown, 0, sub, 1);
+            b.Link(saw1, 0, saws, 0);
+            b.Link(saw2, 0, saws, 1);
+            b.Link(saws, 0, all, 0);
+            b.Link(sub, 0, all, 1);
+            b.Link(noteOn, 0, envelope, 0);
+            b.Link(noteOff, 0, envelope, 1);
+            b.Link(envelope, 1, cutoff, 0);
+            b.Link(all, 0, filter, 0);
+            b.Link(cutoff, 0, filter, 1);
+            b.Link(filter, 0, shaped, 0);
+            b.Link(envelope, 0, shaped, 1);
+            b.Link(shaped, 0, loudness, 0);
+            b.Link(velocity, 0, loudness, 1);
+            b.Link(loudness, 0, level, 0);
+            b.Link(level, 0, chorus, 0);
+            b.Link(level, 0, chorus, 1);
+            ReverbToOutput(b, chorus, 0, chorus, 1, 2.2f, -8.0f);
+        }
+
+        // Glass Bell: four sine partials at the modes of a free bar (1, 2.756, 5.404, 8.933 x the frequency; Fletcher & Rossing,
+        // The Physics of Musical Instruments, 2nd ed., section 2.15), each with its own exponential AD Envelope (higher partials
+        // die sooner), summed -> Velocity -> level -> Reverb. It rings on after Note Off, like a struck bar.
+        void GlassBell(GraphBuilder& b)
+        {
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 880.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            b.Parameter(kInstrumentNoteOff, true);
+            const float ratios[4] = { 1.0f, 2.756f, 5.404f, 8.933f };
+            const float amplitudes[4] = { 1.0f, 0.45f, 0.22f, 0.1f };
+            const float decays[4] = { 2.4f, 1.1f, 0.55f, 0.28f };
+            uint32_t sum = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                const uint32_t partialFrequency = b.Node("Multiply", { { "B", ratios[i] } });
+                const uint32_t oscillator = b.Node("Oscillator", { { "Waveform", int32_t(Sine) } });
+                const uint32_t envelope = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", decays[i] } });
+                const uint32_t shaped = b.Node("Multiply (Audio)");
+                const uint32_t amplitude = b.Node("Gain", { { "Gain", amplitudes[i] } });
+                b.Link(frequency, 0, partialFrequency, 0);
+                b.Link(partialFrequency, 0, oscillator, 1);
+                b.Link(noteOn, 0, envelope, 0);
+                b.Link(oscillator, 0, shaped, 0);
+                b.Link(envelope, 0, shaped, 1);
+                b.Link(shaped, 0, amplitude, 0);
+                if (sum == 0)
+                    sum = amplitude;
+                else
+                {
+                    const uint32_t add = b.Node("Add (Audio)");
+                    b.Link(sum, 0, add, 0);
+                    b.Link(amplitude, 0, add, 1);
+                    sum = add;
+                }
+            }
+            const uint32_t loudness = b.Node("Gain");
+            const uint32_t level = b.Node("Gain", { { "Gain", 0.2f } });
+            b.Link(sum, 0, loudness, 0);
+            b.Link(velocity, 0, loudness, 1);
+            b.Link(loudness, 0, level, 0);
+            ReverbToOutput(b, level, 0, level, 0, 2.5f, -6.0f);
+        }
+
         float KeyToFrequency(int32_t key) { return 440.0f * std::exp2((static_cast<float>(key) - 69.0f) / 12.0f); }
 
         // ---- Writing songs in code ------------------------------------------------------------------------------------------
@@ -270,6 +373,28 @@ namespace NoxAudio
             song.Tracks = { lead, arp, bass, drums };
             return song;
         }
+        // Nox Boot: a start-up sound written for Nox (not a copy of any console's): a Dmaj9 pad swells up, a Glass Bell
+        // arpeggio rises through it, and a bright bell chord lands on beat 3 while a low pad note sits under it. 60 BPM, so a beat
+        // is a second.
+        MusicSong NoxBoot()
+        {
+            MusicSong song;
+            song.Name = "Nox Boot";
+            song.Tempo = 60.0;
+            MusicTrack pad = Track("Pad", "Soft Pad", 2.0f);
+            MusicTrack shimmer = Track("Shimmer", "Glass Bell", -8.0f, 0.25f);
+            MusicTrack chime = Track("Chime", "Glass Bell", -1.0f, -0.1f);
+            for (int32_t key : { 38, 45, 54, 64, 69 }) // D2 A2 F#3 E4 A4
+                pad.Notes.push_back({ 0.0, 5.0, key, 0.8f });
+            const int32_t rising[8] = { 74, 78, 81, 85, 88, 90, 93, 97 }; // D5 F#5 A5 C#6 E6 F#6 A6 C#7
+            for (int i = 0; i < 8; ++i)
+                shimmer.Notes.push_back({ 1.4 + i * 0.16, 0.5, rising[i], 0.45f + 0.05f * i });
+            for (int32_t key : { 74, 81, 86, 90 }) // D5 A5 D6 F#6
+                chime.Notes.push_back({ 3.0, 1.0, key, 0.9f });
+            pad.Notes.push_back({ 3.0, 3.0, 26, 0.9f }); // D1 under the chime
+            song.Tracks = { pad, shimmer, chime };
+            return song;
+        }
     }
 
     double MusicSong::LengthBeats() const
@@ -283,7 +408,8 @@ namespace NoxAudio
 
     std::vector<std::string> BuiltInInstrumentNames()
     {
-        return { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat", "Chip Tom", "Chip Cymbal" };
+        return { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Soft Pad", "Glass Bell", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat",
+                 "Chip Tom", "Chip Cymbal" };
     }
 
     bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph)
@@ -308,6 +434,10 @@ namespace NoxAudio
             ChipSynth(b, Square, 0.25f, 0.18f, 0.002f, 0.08f, 0.4f, 0.05f);
         else if (name == "Triangle Bass")
             ChipSynth(b, Triangle, 0.5f, 0.45f, 0.003f, 0.05f, 0.9f, 0.04f);
+        else if (name == "Soft Pad")
+            SoftPad(b);
+        else if (name == "Glass Bell")
+            GlassBell(b);
         else if (name == "Chip Kick" || name == "Chip Tom")
         {
             // A sine (kick) or triangle (tom) whose pitch falls fast: an AD Envelope's Value mapped to the frequency.
@@ -490,11 +620,14 @@ namespace NoxAudio
                     }
                     const bool alive = voice.Process();
                     grow(at + kAudioGraphBlockFrames);
+                    // Stopped at MaxTailSeconds while still sounding: fade the last block out instead of cutting (no click).
+                    const bool forcedStop = at + kAudioGraphBlockFrames >= last;
                     float blockPeak = 0.0f;
                     float* target = mix.data() + at * 2;
                     for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
                     {
-                        const float l = voice.Left()[i], r = voice.Right()[i];
+                        const float fade = forcedStop ? 1.0f - static_cast<float>(i + 1) / kAudioGraphBlockFrames : 1.0f;
+                        const float l = voice.Left()[i] * fade, r = voice.Right()[i] * fade;
                         target[i * 2] += l * left;
                         target[i * 2 + 1] += r * right;
                         blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
@@ -611,8 +744,13 @@ namespace NoxAudio
             else
             {
                 track.Name = "Channel " + std::to_string(c + 1) + " (program " + std::to_string(program + 1) + ")";
-                // General MIDI program families (1-based in the spec, 0-based here): 32-39 bass, 72-79 pipe (flute, recorder ...).
-                if (program >= 32 && program <= 39)
+                // General MIDI program families (1-based in the spec, 0-based here): 8-15 chromatic percussion (celesta,
+                // glockenspiel ...), 32-39 bass, 72-79 pipe (flute, recorder ...), 88-95 synth pad.
+                if (program >= 8 && program <= 15)
+                    track.Instrument = "Glass Bell";
+                else if (program >= 88 && program <= 95)
+                    track.Instrument = "Soft Pad";
+                else if (program >= 32 && program <= 39)
                     track.Instrument = "Triangle Bass";
                 else if (program >= 72 && program <= 79)
                     track.Instrument = "Flute";
@@ -682,8 +820,11 @@ namespace NoxAudio
                     return false;
                 }
                 channel = nextChannel++;
-                // General MIDI programs, 0-based: 73 Flute, 33 Electric Bass (finger), 80 Lead 1 (square), 81 Lead 2 (sawtooth).
-                const int program = track.Instrument == "Flute" ? 73 : track.Instrument == "Triangle Bass" ? 33 : track.Instrument == "Pulse 25" ? 81 : 80;
+                // General MIDI programs, 0-based: 73 Flute, 33 Electric Bass (finger), 81 Lead 2 (sawtooth), 89 Pad 2 (warm),
+                // 9 Glockenspiel, else 80 Lead 1 (square).
+                const std::string& name = track.Instrument;
+                const int program = name == "Flute" ? 73 : name == "Triangle Bass" ? 33 : name == "Pulse 25" ? 81 : name == "Soft Pad" ? 89
+                                  : name == "Glass Bell" ? 9 : 80;
                 events.push_back({ 0, 1, { uint8_t(0xC0 | channel), uint8_t(program) } });
             }
             for (const MusicNote& note : track.Notes)
@@ -734,7 +875,7 @@ namespace NoxAudio
         return true;
     }
 
-    std::vector<std::string> DemoSongNames() { return { "Korobeiniki", "Ode to Joy", "Nox Chip Groove" }; }
+    std::vector<std::string> DemoSongNames() { return { "Korobeiniki", "Ode to Joy", "Nox Chip Groove", "Nox Boot" }; }
 
     bool MakeDemoSong(const std::string& name, MusicSong& outSong)
     {
@@ -744,6 +885,8 @@ namespace NoxAudio
             outSong = OdeToJoy();
         else if (name == "Nox Chip Groove")
             outSong = ChipGroove();
+        else if (name == "Nox Boot")
+            outSong = NoxBoot();
         else
             return false;
         return true;

@@ -55,6 +55,8 @@ namespace NoxAudio
 
     // Built-in instruments, as audio graphs that follow the instrument parameters above:
     //   "Flute" (STK's physical model, the Flute node), "Square Lead", "Pulse 25", "Triangle Bass" (Oscillator -> ADSR Envelope),
+    //   "Soft Pad" (detuned saws -> Ladder Filter opening with the envelope -> Chorus -> Reverb), "Glass Bell" (four sine partials
+    //   at a free bar's modes -> Reverb),
     //   and the chip drums "Chip Kick", "Chip Snare", "Chip Hat", "Chip Tom" (Oscillator / Noise -> AD Envelope).
     std::vector<std::string> BuiltInInstrumentNames();
     bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph);
@@ -83,12 +85,13 @@ namespace NoxAudio
 
     // Standard MIDI file (.mid) -> song: one track per MIDI channel that plays notes, channel 10 as drums. Times keep their
     // real position (tempo changes included): the song's tempo is the file's first tempo and every note is placed in beats of it.
-    // Instruments are picked from the channel's General MIDI program (basses -> Triangle Bass, flutes / pipes -> Flute,
-    // Lead 1 square -> Square Lead, Lead 2 saw -> Pulse 25, others -> Square Lead / Pulse 25 in turn), and can be changed on the returned tracks.
+    // Instruments are picked from the channel's General MIDI program (chromatic percussion -> Glass Bell, basses -> Triangle
+    // Bass, flutes / pipes -> Flute, Lead 1 square -> Square Lead, Lead 2 saw -> Pulse 25, synth pads -> Soft Pad, others ->
+    // Square Lead / Pulse 25 in turn), and can be changed on the returned tracks.
     bool ImportMidi(const std::filesystem::path& path, MusicSong& outSong, std::string& outError);
 
     // Song -> Standard MIDI file (format 0, 480 ticks a beat): one channel per track (drums on channel 10), the tempo, a
-    // General MIDI program per instrument (Flute 74, Triangle Bass 34, the others Lead 1 / Lead 2), velocities 1 - 127.
+    // General MIDI program per instrument (1-based: Flute 74, Triangle Bass 34, Pulse 25 82, Soft Pad 90, Glass Bell 10, the others Lead 1 81), velocities 1 - 127.
     bool ExportMidi(const MusicSong& song, const std::filesystem::path& path, std::string& outError);
 
     // 16-bit PCM WAV, interleaved samples clipped to -1..1.
@@ -96,7 +99,8 @@ namespace NoxAudio
                     std::string& outError);
 
     // Test songs written into the library: "Korobeiniki" (Russian folk song, 1861, public domain: lead, bass, drums),
-    // "Ode to Joy" (Beethoven, 1824, public domain: flute and bass), "Nox Chip Groove" (written for NoxAudio: four chip parts).
+    // "Ode to Joy" (Beethoven, 1824, public domain: flute and bass), "Nox Chip Groove" (written for NoxAudio: four chip parts),
+    // "Nox Boot" (a start-up sound written for NoxAudio: Soft Pad and Glass Bell).
     std::vector<std::string> DemoSongNames();
     bool MakeDemoSong(const std::string& name, MusicSong& outSong);
 }
