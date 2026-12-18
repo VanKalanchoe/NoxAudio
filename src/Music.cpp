@@ -581,10 +581,12 @@ namespace NoxAudio
         for (size_t t = 0; t < song.Tracks.size(); ++t)
         {
             const MusicTrack& track = song.Tracks[t];
-            if (track.Mute)
+            if (settings.OnlyTrack >= 0 && t != static_cast<size_t>(settings.OnlyTrack))
                 continue;
-            const float gain = std::pow(10.0f, track.GainDb / 20.0f);
-            const double angle = (std::clamp(track.Pan, -1.0f, 1.0f) + 1.0) * kPi / 4.0;
+            if (track.Mute && !settings.UnityTrackMix)
+                continue;
+            const float gain = settings.UnityTrackMix ? 1.0f : std::pow(10.0f, track.GainDb / 20.0f);
+            const double angle = ((settings.UnityTrackMix ? 0.0f : std::clamp(track.Pan, -1.0f, 1.0f)) + 1.0) * kPi / 4.0;
             const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
             const float right = gain * static_cast<float>(std::sin(angle) * std::sqrt(2.0));
             for (size_t n = 0; n < track.Notes.size(); ++n)

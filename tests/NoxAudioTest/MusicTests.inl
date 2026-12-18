@@ -208,4 +208,37 @@
             std::error_code ec;
             std::filesystem::remove(path, ec);
         }
+
+        // 8. Stems: each track rendered alone (OnlyTrack, UnityTrackMix) and mixed with its gain and pan gives the whole song,
+        //    sample for sample (the voices keep their seeds, so the chip drums' noise is the same too).
+        {
+            MusicSong song;
+            MakeDemoSong("Korobeiniki", song);
+            MusicRenderSettings settings;
+            MusicRenderResult whole;
+            std::string error;
+            CHECK(RenderSong(song, settings, whole, error));
+            std::vector<float> sum(whole.Interleaved.size(), 0.0f);
+            for (size_t t = 0; t < song.Tracks.size(); ++t)
+            {
+                MusicRenderSettings one = settings;
+                one.OnlyTrack = static_cast<int32_t>(t);
+                one.UnityTrackMix = true;
+                MusicRenderResult stem;
+                CHECK(RenderSong(song, one, stem, error));
+                const float gain = std::pow(10.0f, song.Tracks[t].GainDb / 20.0f);
+                const double angle = (song.Tracks[t].Pan + 1.0) * 3.14159265358979323846 / 4.0;
+                const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
+                const float right = gain * static_cast<float>(std::sin(angle) * std::sqrt(2.0));
+                for (size_t i = 0; i + 1 < stem.Interleaved.size() && i + 1 < sum.size(); i += 2)
+                {
+                    sum[i] += stem.Interleaved[i] * left;
+                    sum[i + 1] += stem.Interleaved[i + 1] * right;
+                }
+            }
+            float worst = 0.0f;
+            for (size_t i = 0; i < sum.size(); ++i)
+                worst = std::max(worst, std::fabs(sum[i] - whole.Interleaved[i]));
+            CHECK(worst < 1.0e-5f);
+        }
     }

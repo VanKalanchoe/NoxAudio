@@ -70,6 +70,11 @@ namespace NoxAudio
         float MaxTailSeconds = 4.0f; // a voice is stopped this long after its Note Off at the latest
         // Looks up instruments that are not built in (e.g. a .naudiograph file the studio loaded); may be empty.
         std::function<bool(const std::string& name, NodeGraph& outGraph)> ResolveInstrument;
+        // Render one track only (its index; -1: every track). Its voices get the same random seeds as in the whole song, so the
+        // tracks rendered one by one add up to the whole song exactly (a studio's stems).
+        int32_t OnlyTrack = -1;
+        // Ignore the tracks' Gain, Pan and Mute (unity gain, centre): for stems that a mixer gains and pans afterwards.
+        bool UnityTrackMix = false;
     };
 
     struct MusicRenderResult
