@@ -18,7 +18,6 @@ if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 endif()
 
 option(NOXAUDIO_BUILD_TESTS "Build standalone NoxAudio verification tests" ON)
-option(NOXAUDIO_BUILD_TOOLS "Build the NoxAudio command-line tools (NoxSongRender)" ON)
 
 # -----------------------------------------------------------------------------
 # Third-Party Dependencies
@@ -182,32 +181,4 @@ if(NOXAUDIO_BUILD_TESTS)
     endif()
 
     add_test(NAME NoxAudioTest COMMAND NoxAudioTest)
-endif()
-
-# -----------------------------------------------------------------------------
-# Command-Line Tools
-# -----------------------------------------------------------------------------
-# NoxSongRender: renders the demo songs or a MIDI file to a WAV with the built-in instruments (NoxAudio/Music.h).
-function(noxaudio_copy_runtime target)
-    if(WIN32 AND EXISTS "${NOXAUDIO_PHONON_DLL}")
-        add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NOXAUDIO_PHONON_DLL}" "$<TARGET_FILE_DIR:${target}>")
-    elseif(APPLE AND EXISTS "${NOXAUDIO_PHONON_LIB}")
-        set_target_properties(${target} PROPERTIES
-            BUILD_RPATH "@loader_path;${NOXAUDIO_STEAMAUDIO_DIR}/lib/osx" INSTALL_RPATH "@loader_path")
-        add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NOXAUDIO_PHONON_LIB}" "$<TARGET_FILE_DIR:${target}>")
-    elseif(UNIX AND EXISTS "${NOXAUDIO_PHONON_LIB}")
-        set_target_properties(${target} PROPERTIES
-            BUILD_RPATH "$ORIGIN;${NOXAUDIO_STEAMAUDIO_DIR}/lib/linux-x64" INSTALL_RPATH "$ORIGIN")
-        add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NOXAUDIO_PHONON_LIB}" "$<TARGET_FILE_DIR:${target}>")
-    endif()
-endfunction()
-
-if(NOXAUDIO_BUILD_TOOLS)
-    add_executable(NoxSongRender tools/NoxSongRender/main.cpp)
-    target_link_libraries(NoxSongRender PRIVATE NoxAudio::Core)
-    target_compile_features(NoxSongRender PRIVATE cxx_std_20)
-    noxaudio_copy_runtime(NoxSongRender)
 endif()

@@ -36,16 +36,6 @@ build\Release\NoxAudioTest.exe
 
 Pass `--msvc` to `scripts\setup_build.bat` to use the MSVC toolset instead of ClangCL.
 
-## NoxSongRender
-
-A command-line tool (target `NoxSongRender`, option `NOXAUDIO_BUILD_TOOLS`) that renders songs to WAV with the built-in instruments:
-
-```bat
-NoxSongRender --list                         :: instruments and demo songs
-NoxSongRender --demos out                    :: every demo song to out\<name>.wav
-NoxSongRender song.mid song.wav --track 2=Flute --gain 3=-6 --mute 4
-```
-
 ## CMake Integration
 
 ```cmake
@@ -53,7 +43,7 @@ add_subdirectory(NoxAudio)
 target_link_libraries(MyApp PRIVATE NoxAudio::Core)
 ```
 
-Aliases `NoxAudio::Core` and `NoxAudio::NoxAudio` are provided. Set `-DNOXAUDIO_BUILD_TESTS=OFF` (and `-DNOXAUDIO_BUILD_TOOLS=OFF` if you do not want NoxSongRender) when embedding into a larger project.
+Aliases `NoxAudio::Core` and `NoxAudio::NoxAudio` are provided. Set `-DNOXAUDIO_BUILD_TESTS=OFF` when embedding into a larger project.
 
 ## License
 
