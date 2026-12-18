@@ -56,6 +56,7 @@ namespace NoxAudio
         if (name == "Int") return AudioPinType::Int;
         if (name == "Bool") return AudioPinType::Bool;
         if (name == "Trigger") return AudioPinType::Trigger;
+        if (name == "Notes") return AudioPinType::Notes;
         return AudioPinType::Float;
     }
 
@@ -108,8 +109,17 @@ namespace NoxAudio
 
     AudioClipStream* AudioNodeSetup::CreateStream()
     {
+        if (m_Instance->m_Restarting && m_Instance->m_StreamsReused < m_Instance->m_Streams.size())
+            return m_Instance->m_Streams[m_Instance->m_StreamsReused++].get();
         m_Instance->m_Streams.push_back(std::make_shared<AudioClipStream>(static_cast<uint32_t>(m_SampleRate)));
         return m_Instance->m_Streams.back().get();
+    }
+
+    void AudioNodeSetup::ShareStreams(const AudioGraphInstance& inner)
+    {
+        for (const std::shared_ptr<AudioClipStream>& stream : inner.m_Streams)
+            if (std::find(m_Instance->m_Streams.begin(), m_Instance->m_Streams.end(), stream) == m_Instance->m_Streams.end())
+                m_Instance->m_Streams.push_back(stream);
     }
 
     int32_t AudioNodeSetup::ParameterIndex(const std::string& name) const
@@ -407,6 +417,7 @@ namespace NoxAudio
 
         program->m_AudioSlots = 1;
         program->m_TriggerSlots = 1;
+        program->m_NoteSlots = 1;
         std::vector<uint32_t> outputSlotBase(compiled.Nodes.size(), 0);
         for (uint32_t index = 0; index < compiled.Nodes.size(); ++index)
         {
@@ -437,7 +448,7 @@ namespace NoxAudio
                         node.ConnectedMask |= uint64_t(1) << input;
                     continue;
                 }
-                if (type == AudioPinType::Audio || type == AudioPinType::Trigger)
+                if (type == AudioPinType::Audio || type == AudioPinType::Trigger || type == AudioPinType::Notes)
                 {
                     program->m_PinSlots.push_back(0);
                     continue;
@@ -460,6 +471,10 @@ namespace NoxAudio
                 case AudioPinType::Trigger:
                     program->m_OutputTriggerSlots.push_back(program->m_TriggerSlots);
                     program->m_PinSlots.push_back(program->m_TriggerSlots++);
+                    break;
+                case AudioPinType::Notes:
+                    program->m_OutputNoteSlots.push_back(program->m_NoteSlots);
+                    program->m_PinSlots.push_back(program->m_NoteSlots++);
                     break;
                 default:
                     program->m_PinSlots.push_back(program->m_ValueSlots++);
@@ -579,23 +594,65 @@ namespace NoxAudio
                     m_ParameterValues[i] = NodeGraphValueToFloat(found->second, m_ParameterValues[i]);
         }
 
+        m_ParameterStart = m_ParameterValues;
+        m_Notes.assign(p.m_NoteSlots, AudioNotes{});
+
         m_State.reset(new std::byte[std::max<size_t>(p.m_StateBytes, 1)]);
+        InitNodes(seed, false);
+    }
+
+    void AudioGraphInstance::InitNodes(uint32_t seed, bool restart)
+    {
+        const AudioGraphProgram& p = *m_Program;
         AudioNodeSetup setup;
         setup.m_Program = &p;
         setup.m_Instance = this;
-        setup.m_SampleRate = sampleRate;
+        setup.m_SampleRate = m_SampleRate;
         for (size_t i = 0; i < p.m_Nodes.size(); ++i)
         {
             const AudioGraphProgram::Node& node = p.m_Nodes[i];
             void* state = m_State.get() + node.StateOffset;
-            if (node.Impl->Construct)
-                node.Impl->Construct(state);
             setup.m_Node = &p.m_Compiled.Nodes[node.CompiledIndex];
             setup.m_Seed = seed * 2654435761u + static_cast<uint32_t>(i) * 40503u + 1u;
             setup.m_VariableCount = node.VariableCount;
+            if (restart && node.Impl->Restart)
+            {
+                node.Impl->Restart(state, setup);
+                continue;
+            }
+            if (restart && node.Impl->Destroy)
+                node.Impl->Destroy(state);
+            if (node.Impl->Construct)
+                node.Impl->Construct(state);
             if (node.Impl->Init)
                 node.Impl->Init(state, setup);
         }
+    }
+
+    void AudioGraphInstance::Restart(uint32_t seed)
+    {
+        const AudioGraphProgram& p = *m_Program;
+        std::fill(m_Audio.begin(), m_Audio.end(), 0.0f);
+        std::fill(m_Values.begin(), m_Values.end(), 0.0f);
+        for (const AudioGraphProgram::Constant& constant : p.m_Constants)
+            m_Values[constant.Slot] = constant.Value;
+        for (AudioTriggers& triggers : m_Triggers)
+            triggers.Clear();
+        for (AudioNotes& notes : m_Notes)
+            notes.Clear();
+        m_ParameterValues = m_ParameterStart; // (same size: no allocation)
+        std::fill(m_ParameterFired.begin(), m_ParameterFired.end(), uint16_t(0));
+        for (AudioTriggers& triggers : m_ParameterTriggers)
+            triggers.Clear();
+        m_VoicePitch = 1.0f;
+        m_FirstBlock = true;
+        m_Finished = false;
+        m_FinishFrame = kAudioGraphBlockFrames;
+        m_Starvations = 0;
+        m_Restarting = true;
+        m_StreamsReused = 0;
+        InitNodes(seed, true);
+        m_Restarting = false;
     }
 
     AudioGraphInstance::~AudioGraphInstance()
@@ -623,6 +680,8 @@ namespace NoxAudio
         const AudioGraphProgram& p = *m_Program;
         for (uint32_t slot : p.m_OutputTriggerSlots)
             m_Triggers[slot].Clear();
+        for (uint32_t slot : p.m_OutputNoteSlots)
+            m_Notes[slot].Clear();
         for (size_t i = 0; i < m_ParameterTriggers.size(); ++i)
         {
             m_ParameterTriggers[i].Clear();

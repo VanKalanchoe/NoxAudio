@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <sstream>
 #include <fstream>
 #include <initializer_list>
 #include <map>
@@ -407,6 +410,119 @@ namespace NoxAudio
         return end;
     }
 
+    std::string MusicKeyName(int32_t key)
+    {
+        static const char* const kNames[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        const int32_t clamped = std::clamp(key, 0, 127);
+        return std::string(kNames[clamped % 12]) + std::to_string(clamped / 12 - 1);
+    }
+
+    namespace
+    {
+        bool ParseKey(const std::string& word, int32_t& outKey)
+        {
+            if (word.empty())
+                return false;
+            if (std::isdigit(static_cast<unsigned char>(word[0])))
+            {
+                size_t used = 0;
+                int value = -1;
+                try { value = std::stoi(word, &used); } catch (...) { return false; }
+                if (used != word.size() || value < 0 || value > 127)
+                    return false;
+                outKey = value;
+                return true;
+            }
+            static const int kSemitone[7] = { 9, 11, 0, 2, 4, 5, 7 }; // A B C D E F G
+            const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>(word[0])));
+            if (letter < 'A' || letter > 'G')
+                return false;
+            int32_t semitone = kSemitone[letter - 'A'];
+            size_t i = 1;
+            for (; i < word.size() && (word[i] == '#' || word[i] == 'b'); ++i)
+                semitone += word[i] == '#' ? 1 : -1;
+            if (i == word.size())
+                return false;
+            size_t used = 0;
+            int octave = 0;
+            try { octave = std::stoi(word.substr(i), &used); } catch (...) { return false; }
+            if (i + used != word.size())
+                return false;
+            const int32_t key = (octave + 1) * 12 + semitone;
+            if (key < 0 || key > 127)
+                return false;
+            outKey = key;
+            return true;
+        }
+    }
+
+    bool ParseNoteClipText(const std::string& text, std::vector<MusicNote>& outNotes, std::string& outError)
+    {
+        outNotes.clear();
+        bool ok = true;
+        size_t begin = 0;
+        int entry = 0;
+        while (begin <= text.size() && ok)
+        {
+            size_t end = text.find_first_of(";\n", begin);
+            if (end == std::string::npos)
+                end = text.size();
+            const std::string entryText = text.substr(begin, end - begin);
+            std::istringstream words(entryText);
+            begin = end + 1;
+            std::vector<std::string> parts;
+            for (std::string word; words >> word;)
+                parts.push_back(word);
+            if (parts.empty())
+                continue;
+            ++entry;
+            MusicNote note;
+            auto number = [](const std::string& word, double& out)
+            {
+                char* stop = nullptr;
+                out = std::strtod(word.c_str(), &stop);
+                return stop && *stop == '\0' && std::isfinite(out);
+            };
+            double start = 0.0, length = 0.0, velocity = 0.8;
+            if (parts.size() < 3 || parts.size() > 4 || !number(parts[0], start) || !number(parts[1], length) || !ParseKey(parts[2], note.Key) ||
+                (parts.size() == 4 && !number(parts[3], velocity)) || start < 0.0 || length <= 0.0 || velocity < 0.0 || velocity > 1.0)
+            {
+                const size_t first = entryText.find_first_not_of(" \t\r");
+                const size_t last = entryText.find_last_not_of(" \t\r");
+                outError = "Note " + std::to_string(entry) + " (\"" + entryText.substr(first, last - first + 1) + "\"): write it as <start beat> <length in beats> <key> [velocity 0..1], e.g. 0 1 C4 0.8";
+                ok = false;
+                break;
+            }
+            note.Start = start;
+            note.Length = length;
+            note.Velocity = static_cast<float>(velocity);
+            outNotes.push_back(note);
+        }
+        std::stable_sort(outNotes.begin(), outNotes.end(), [](const MusicNote& a, const MusicNote& b) { return a.Start < b.Start; });
+        return ok;
+    }
+
+    std::string NoteClipText(const std::vector<MusicNote>& notes)
+    {
+        std::string text;
+        char buffer[64];
+        for (const MusicNote& note : notes)
+        {
+            std::snprintf(buffer, sizeof(buffer), "%s%g %g %s %g", text.empty() ? "" : "; ", note.Start, note.Length, MusicKeyName(note.Key).c_str(),
+                          static_cast<double>(note.Velocity));
+            text += buffer;
+        }
+        return text;
+    }
+
+    double NoteClipLoopBeats(const std::vector<MusicNote>& notes)
+    {
+        double end = 0.0;
+        for (const MusicNote& note : notes)
+            end = std::max(end, note.Start + note.Length);
+        return std::max(4.0, std::ceil(end / 4.0 - 1e-9) * 4.0);
+    }
+
     std::vector<std::string> BuiltInInstrumentNames()
     {
         return { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Soft Pad", "Glass Bell", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat",
@@ -579,6 +695,7 @@ namespace NoxAudio
         };
 
         uint32_t skipped = 0;
+        const uint64_t stealFade = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(kStealFadeSeconds * rate)));
         for (size_t t = 0; t < song.Tracks.size(); ++t)
         {
             const MusicTrack& track = song.Tracks[t];
@@ -590,49 +707,166 @@ namespace NoxAudio
             const double angle = ((settings.UnityTrackMix ? 0.0f : std::clamp(track.Pan, -1.0f, 1.0f)) + 1.0) * kPi / 4.0;
             const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
             const float right = gain * static_cast<float>(std::sin(angle) * std::sqrt(2.0));
-            for (size_t n = 0; n < track.Notes.size(); ++n)
+
+            // The voices to play: one per note (Poly, Mono), or one per phrase of overlapping notes (Legato: a note that starts
+            // while the one before it is held glides that voice to its key, and the phrase ends with the last note's Note Off).
+            struct Glide { uint64_t At; int32_t Key; };
+            struct Plan
             {
-                const MusicNote& note = track.Notes[n];
-                const std::string name = track.Drums ? ChipDrumForKey(note.Key) : track.Instrument;
-                if (name.empty())
+                size_t Note = 0;          // the first note (the voice's seed, and where it is summed in the mix)
+                std::string Instrument;
+                uint64_t Start = 0, Off = 0;
+                int32_t Key = 60;
+                float Velocity = 0.8f;
+                std::vector<Glide> Glides;
+            };
+            std::vector<Plan> plans;
+            {
+                std::vector<size_t> order;
+                for (size_t n = 0; n < track.Notes.size(); ++n)
+                    order.push_back(n);
+                auto startOf = [&](const MusicNote& note) { return static_cast<uint64_t>(std::llround(std::max(0.0, song.BeatsToSeconds(note.Start)) * rate)); };
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return startOf(track.Notes[a]) < startOf(track.Notes[b]); });
+                for (size_t n : order)
                 {
-                    ++skipped;
-                    continue;
+                    const MusicNote& note = track.Notes[n];
+                    const std::string name = track.Drums ? ChipDrumForKey(note.Key) : track.Instrument;
+                    if (name.empty())
+                    {
+                        ++skipped;
+                        continue;
+                    }
+                    const uint64_t start = startOf(note);
+                    const uint64_t length = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(song.BeatsToSeconds(note.Length) * rate)));
+                    if (track.Mode == VoiceMode::Legato && !plans.empty() && plans.back().Instrument == name && start < plans.back().Off)
+                    {
+                        plans.back().Glides.push_back({ start, note.Key });
+                        plans.back().Off = start + length;
+                        continue;
+                    }
+                    plans.push_back({ n, name, start, start + length, note.Key, std::clamp(note.Velocity, 0.0f, 1.0f), {} });
                 }
+            }
+
+            // Each voice is rendered into its own buffer (whole blocks from its start), so a later note can still fade it out
+            // when it takes the voice over; buffers are summed into the mix in note order once nothing can change them, which keeps
+            // the sum the same, sample for sample, as summing every note in turn.
+            struct Rendered
+            {
+                std::vector<float> Samples; // stereo, from the plan's Start
+                uint64_t End = 0;           // the first frame after its sound (its last block's end, or the steal fade's end)
+                bool Final = false;
+            };
+            std::vector<Rendered> rendered(plans.size());
+            std::vector<size_t> active; // (plans sounding, in start order)
+            std::vector<size_t> commitOrder(plans.size());
+            for (size_t i = 0; i < plans.size(); ++i)
+                commitOrder[i] = i;
+            std::stable_sort(commitOrder.begin(), commitOrder.end(), [&](size_t a, size_t b) { return plans[a].Note < plans[b].Note; });
+            size_t nextCommit = 0;
+            auto commitReady = [&]()
+            {
+                while (nextCommit < commitOrder.size() && rendered[commitOrder[nextCommit]].Final)
+                {
+                    const Plan& plan = plans[commitOrder[nextCommit]];
+                    Rendered& voice = rendered[commitOrder[nextCommit]];
+                    const size_t frames = voice.Samples.size() / 2;
+                    grow(plan.Start + frames);
+                    float* target = mix.data() + plan.Start * 2;
+                    for (size_t i = 0; i < frames; ++i)
+                    {
+                        target[i * 2] += voice.Samples[i * 2] * left;
+                        target[i * 2 + 1] += voice.Samples[i * 2 + 1] * right;
+                    }
+                    std::vector<float>().swap(voice.Samples);
+                    ++nextCommit;
+                }
+            };
+            const uint32_t limit = track.Mode == VoiceMode::Poly ? static_cast<uint32_t>(std::clamp(track.Voices, 1, kMaxVoices)) : 1u;
+            std::vector<VoiceCandidate> candidates;
+
+            for (size_t p = 0; p < plans.size(); ++p)
+            {
+                const Plan& plan = plans[p];
+                // Voices that ended before this note are done.
+                for (size_t i = 0; i < active.size();)
+                {
+                    if (rendered[active[i]].End <= plan.Start)
+                    {
+                        rendered[active[i]].Final = true;
+                        active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                    }
+                    else
+                        ++i;
+                }
+                // Over the limit: a sounding voice gives way, fading out from this note's start.
+                if (active.size() >= limit)
+                {
+                    candidates.clear();
+                    for (size_t a : active)
+                    {
+                        int32_t key = plans[a].Key;
+                        for (const Glide& glide : plans[a].Glides)
+                            if (glide.At <= plan.Start)
+                                key = glide.Key;
+                        candidates.push_back({ key, plans[a].Off > plan.Start, static_cast<uint64_t>(a) });
+                    }
+                    const size_t victim = active[static_cast<size_t>(ChooseVoiceToSteal(candidates.data(), static_cast<uint32_t>(candidates.size()), plan.Key))];
+                    Rendered& stolen = rendered[victim];
+                    const uint64_t from = plan.Start - plans[victim].Start;
+                    const size_t frames = stolen.Samples.size() / 2;
+                    for (uint64_t i = from; i < frames; ++i)
+                    {
+                        const uint64_t k = i - from;
+                        const float fade = k < stealFade ? 1.0f - static_cast<float>(k + 1) / static_cast<float>(stealFade) : 0.0f;
+                        stolen.Samples[i * 2] *= fade;
+                        stolen.Samples[i * 2 + 1] *= fade;
+                    }
+                    stolen.End = std::min(stolen.End, plan.Start + stealFade);
+                    stolen.Final = true;
+                    active.erase(std::find(active.begin(), active.end(), victim));
+                    ++out.StolenVoices;
+                }
+
                 Instrument* instrument = nullptr;
-                if (!instrumentFor(name, instrument))
+                if (!instrumentFor(plan.Instrument, instrument))
                     return false;
-                const uint64_t start = static_cast<uint64_t>(std::llround(std::max(0.0, song.BeatsToSeconds(note.Start)) * rate));
-                const uint64_t length = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(song.BeatsToSeconds(note.Length) * rate)));
-                const uint64_t off = start + length;
+                const uint64_t start = plan.Start;
+                const uint64_t off = plan.Off;
                 const uint64_t last = off + static_cast<uint64_t>(settings.MaxTailSeconds * rate);
-                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + n * 7919u + 1u);
+                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plan.Note * 7919u + 1u);
                 AudioGraphInstance voice(instrument->Program, settings.SampleRate, seed, nullptr);
-                voice.SetParameter(instrument->Frequency, KeyToFrequency(note.Key));
-                voice.SetParameter(instrument->Velocity, std::clamp(note.Velocity, 0.0f, 1.0f));
+                voice.SetParameter(instrument->Frequency, KeyToFrequency(plan.Key));
+                voice.SetParameter(instrument->Velocity, plan.Velocity);
                 voice.FireParameter(instrument->NoteOn, 0);
                 bool offSent = instrument->NoteOff < 0;
                 uint32_t quietBlocks = 0;
+                size_t glide = 0;
                 ++out.Voices;
+                Rendered& buffer = rendered[p];
                 for (uint64_t at = start; at < last; at += kAudioGraphBlockFrames)
                 {
+                    // Legato: the pitch moves to the next note's key in the block that holds its start.
+                    while (glide < plan.Glides.size() && plan.Glides[glide].At < at + kAudioGraphBlockFrames)
+                        voice.SetParameter(instrument->Frequency, KeyToFrequency(plan.Glides[glide++].Key));
                     if (!offSent && off < at + kAudioGraphBlockFrames)
                     {
                         voice.FireParameter(instrument->NoteOff, static_cast<uint32_t>(off - at));
                         offSent = true;
                     }
                     const bool alive = voice.Process();
-                    grow(at + kAudioGraphBlockFrames);
                     // Stopped at MaxTailSeconds while still sounding: fade the last block out instead of cutting (no click).
                     const bool forcedStop = at + kAudioGraphBlockFrames >= last;
                     float blockPeak = 0.0f;
-                    float* target = mix.data() + at * 2;
+                    const size_t base = buffer.Samples.size();
+                    buffer.Samples.resize(base + kAudioGraphBlockFrames * 2);
+                    float* target = buffer.Samples.data() + base;
                     for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
                     {
                         const float fade = forcedStop ? 1.0f - static_cast<float>(i + 1) / kAudioGraphBlockFrames : 1.0f;
                         const float l = voice.Left()[i] * fade, r = voice.Right()[i] * fade;
-                        target[i * 2] += l * left;
-                        target[i * 2 + 1] += r * right;
+                        target[i * 2] = l;
+                        target[i * 2 + 1] = r;
                         blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
                     }
                     if (!alive)
@@ -644,7 +878,13 @@ namespace NoxAudio
                             break;
                     }
                 }
+                buffer.End = start + buffer.Samples.size() / 2;
+                active.push_back(p);
+                commitReady();
             }
+            for (size_t a : active)
+                rendered[a].Final = true;
+            commitReady();
         }
         if (skipped)
             out.Warnings.push_back(std::to_string(skipped) + " drum notes skipped: no chip drum for their key (General MIDI keys 35 - 59 are played).");

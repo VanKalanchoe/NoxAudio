@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -360,6 +362,7 @@ namespace
 
 #include "MusicTests.inl"
 #include "MixerTests.inl"
+#include "PolyphonyTests.inl"
 }
 
 int main()
@@ -374,6 +377,7 @@ int main()
     TestSpatialAudioAndAcousticBake();
     TestMusic();
     TestMixerNode();
+    TestPolyphony();
 
     if (g_Failures == 0)
     {

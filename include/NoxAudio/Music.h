@@ -6,6 +6,8 @@
 //   Frequency (Float, Hz), Velocity (Float, 0..1), Note On (Trigger), Note Off (Trigger).
 // Each note plays on its own instance of the instrument's graph (a voice), started at the note's sample and given Note Off
 // at its end, then left to ring out; voices are summed per track, the track's gain (dB) and pan applied, tracks summed.
+// A track plays at most Voices notes at once (its Mode: Poly / Mono / Legato, Voices.h); a note over the limit takes a voice
+// over as the Instrument node does (ChooseVoiceToSteal), the old note fading out over kStealFadeSeconds.
 // RenderSong does this offline (no audio device), so a song renders the same on every machine.
 
 #include <cstdint>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "NoxAudio/NodeGraph.h"
+#include "NoxAudio/Voices.h"
 
 namespace NoxAudio
 {
@@ -40,6 +43,8 @@ namespace NoxAudio
         float Pan = 0.0f;       // -1 left .. +1 right (equal power)
         bool Mute = false;
         bool Drums = false;     // notes pick a drum by key (General MIDI drum keys: 36 kick, 38 snare, 42 closed hat ...)
+        int32_t Voices = kDefaultVoices;  // notes sounding at once, 1..kMaxVoices (Poly); ringing release tails count
+        VoiceMode Mode = VoiceMode::Poly; // Mono / Legato: one voice (Voices is not used)
         std::vector<MusicNote> Notes;
     };
 
@@ -64,6 +69,17 @@ namespace NoxAudio
     // The built-in drum played for a General MIDI drum key (35 - 81); empty for keys it has no drum for.
     std::string ChipDrumForKey(int32_t key);
 
+    // A Note Clip node's Note List: notes as text, "<start beat> <length in beats> <key> [velocity]" separated by ';' or new
+    // lines; the key is a MIDI number (60) or a name (C4, F#3, Bb2: C4 = 60, sharps # and flats b), velocity 0..1 (0.8 when left
+    // out). "0 1 C4; 0 1 E4; 0 1 G4" is a C major chord on the first beat. False with the first mistake in outError (the notes
+    // before it are kept); the notes come out sorted by start.
+    bool ParseNoteClipText(const std::string& text, std::vector<MusicNote>& outNotes, std::string& outError);
+    std::string NoteClipText(const std::vector<MusicNote>& notes);
+    // How long a Note Clip plays before it loops or finishes when its Length is 0: its notes' end rounded up to a whole 4/4 bar.
+    double NoteClipLoopBeats(const std::vector<MusicNote>& notes);
+    // "C4" for 60 (sharps: "C#4").
+    std::string MusicKeyName(int32_t key);
+
     struct MusicRenderSettings
     {
         float SampleRate = 48000.0f;
@@ -81,7 +97,8 @@ namespace NoxAudio
     {
         std::vector<float> Interleaved; // stereo, Left Right Left Right ...
         uint32_t Frames = 0;
-        uint32_t Voices = 0;
+        uint32_t Voices = 0;        // voices played (one per note; Legato: one per phrase)
+        uint32_t StolenVoices = 0;  // voices that gave way to a note over a track's Voices (faded out early)
         float Peak = 0.0f; // the loudest sample before clipping (1.0 = full scale)
         std::vector<std::string> Warnings;
     };

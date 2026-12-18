@@ -90,6 +90,8 @@ namespace NoxAudio
             impl.Destroy = [](void* memory) { static_cast<State*>(memory)->~State(); };
             impl.Init = [](void* memory, AudioNodeSetup& setup) { Node::Init(*static_cast<State*>(memory), setup); };
             impl.Process = [](AudioNodeRun& run) { Node::Process(run, *static_cast<State*>(run.State)); };
+            if constexpr (requires(State& state, AudioNodeSetup& setup) { Node::Restart(state, setup); })
+                impl.Restart = [](void* memory, AudioNodeSetup& setup) { Node::Restart(*static_cast<State*>(memory), setup); };
             RegisterAudioNodeImpl(desc.TypeName, impl);
             NodeTypeRegistry::Register(std::move(desc));
         }
@@ -1989,6 +1991,14 @@ namespace NoxAudio
                         state.Effect->SetParameter(static_cast<uint32_t>(i), static_cast<float>(setup.Int(parameter.Name, static_cast<int32_t>(parameter.Default))));
                 }
             }
+            // A pooled voice starting again (AudioGraphInstance::Restart): the effect is cleared, not created again (no allocation).
+            static void Restart(State& state, AudioNodeSetup&)
+            {
+                if (state.Effect)
+                    state.Effect->Restart();
+                std::memset(state.Left, 0, sizeof(state.Left));
+                std::memset(state.Right, 0, sizeof(state.Right));
+            }
             static void Process(AudioNodeRun& run, State& state)
             {
                 const float* inLeft = run.Audio(0);
@@ -2349,6 +2359,9 @@ namespace NoxAudio
         RegisterEffectNode<AudioEffectType::Phaser>();
         RegisterEffectNode<AudioEffectType::Distortion>();
         RegisterEffectNode<AudioEffectType::Bitcrusher>();
+
+        // Music: Note Clip -> (a Notes wire) -> Instrument.
+        RegisterMusicNodeTypes();
     }
 
     NodeGraph CreateEmptyAudioGraph()

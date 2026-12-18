@@ -184,6 +184,14 @@ namespace NoxAudio
                     right[n] = r * gain;
                 }
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                std::fill(std::begin(m_Current), std::end(m_Current), 0.0f);
+                m_Output = {};
+            }
             void Reset() override
             {
                 for (auto& bands : m_Bands)
@@ -231,6 +239,17 @@ namespace NoxAudio
                         right[n] = m_Filters[1].Process(right[n]);
                     }
                 }
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_Frequency = {};
+                m_Type = BiquadType::LowPass;
+                m_Q = 0.707f;
+                m_Filters[0] = {};
+                m_Filters[1] = {};
             }
             void Reset() override
             {
@@ -302,6 +321,13 @@ namespace NoxAudio
                     right[n] *= wet;
                 }
                 m_GainReduction.store(-deepest, std::memory_order_relaxed);
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Makeup = {};
+                m_Mix = {};
             }
             void Reset() override
             {
@@ -379,6 +405,12 @@ namespace NoxAudio
                 }
                 m_GainReduction.store(-LinearToDb(lowest), std::memory_order_relaxed);
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Input = {};
+            }
             void Reset() override
             {
                 m_Delay[0].Reset();
@@ -452,6 +484,11 @@ namespace NoxAudio
                 }
                 m_GainReduction.store(-LinearToDb(lowest), std::memory_order_relaxed);
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+            }
             void Reset() override
             {
                 m_Detector = 0.0f;
@@ -518,6 +555,18 @@ namespace NoxAudio
                     left[n] = inL * dry + echoL * wet;
                     right[n] = inR * dry + echoR * wet;
                 }
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_TimeL = m_TimeR = 0.0f;
+                m_Damp[0] = {};
+                m_Damp[1] = {};
+                m_Feedback = {};
+                m_Wet = {};
+                m_Dry = {};
             }
             void Reset() override
             {
@@ -690,6 +739,22 @@ namespace NoxAudio
                 }
                 for (Complex& phasor : m_Phasor)
                     phasor /= std::abs(phasor);
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                for (uint32_t i = 0; i < kLines; ++i)
+                {
+                    const float phase = kTwoPi * static_cast<float>(i) / static_cast<float>(kLines);
+                    m_Phasor[i] = { std::cos(phase), std::sin(phase) };
+                }
+                m_Scale = 1.0f;
+                m_PreDelayFrames = 0.0f;
+                m_Started = false;
+                m_Wet = {};
+                m_Dry = {};
+                m_Early = {};
             }
             void Reset() override
             {
@@ -905,6 +970,14 @@ namespace NoxAudio
                     right[n] = right[n] * dry + y.imag() * wet;
                 }
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Head = 0;
+                m_Wet = {};
+                m_Dry = {};
+            }
             void Reset() override
             {
                 std::fill(m_Spectra.begin(), m_Spectra.end(), Complex());
@@ -977,6 +1050,14 @@ namespace NoxAudio
                     m_Phase -= std::floor(m_Phase);
                 }
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Phase = 0.0f;
+                m_Feedback = {};
+                m_Mix = {};
+            }
             void Reset() override
             {
                 m_Lines[0].Reset();
@@ -1042,6 +1123,14 @@ namespace NoxAudio
                     m_Phase += increment;
                     m_Phase -= std::floor(m_Phase);
                 }
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Phase = 0.0f;
+                m_Feedback = {};
+                m_Mix = {};
             }
             void Reset() override
             {
@@ -1160,6 +1249,19 @@ namespace NoxAudio
                     }
                 }
             }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_UpPosition[0] = m_UpPosition[1] = 0;
+                m_DownPosition[0] = m_DownPosition[1] = 0;
+                m_ToneFilter[0] = {};
+                m_ToneFilter[1] = {};
+                m_Tone = {};
+                m_Drive = {};
+                m_Output = {};
+                m_Mix = {};
+            }
             void Reset() override
             {
                 std::memset(m_Up, 0, sizeof(m_Up));
@@ -1209,6 +1311,12 @@ namespace NoxAudio
                     left[n] = left[n] * (1.0f - mix) + m_Held[0] * mix;
                     right[n] = right[n] * (1.0f - mix) + m_Held[1] * mix;
                 }
+            }
+            // As constructed (parameters kept): Reset, and the parameter smoothing and LFO phases too.
+            void Restart() override
+            {
+                Reset();
+                m_Mix = {};
             }
             void Reset() override
             {

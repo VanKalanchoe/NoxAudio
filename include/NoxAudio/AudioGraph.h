@@ -19,6 +19,7 @@ namespace NoxAudio
     inline constexpr const char* kAudioGraphDomain = "AudioGraph";
     inline constexpr uint32_t kAudioGraphBlockFrames = 256;
     inline constexpr uint32_t kMaxTriggersPerBlock = 16;
+    inline constexpr uint32_t kMaxNotesPerBlock = 64;
 
     enum class AudioPinType : uint8_t
     {
@@ -26,7 +27,41 @@ namespace NoxAudio
         Float,
         Int,
         Bool,
-        Trigger
+        Trigger,
+        Notes // a stream of note on / off events (a "Notes" wire: a Note Clip -> an Instrument), as MIDI note messages
+    };
+
+    // One note event on a Notes wire: a key starts (On, with its velocity) or ends, at a frame of the block.
+    struct AudioNoteEvent
+    {
+        uint16_t Frame = 0;     // 0 .. kAudioGraphBlockFrames - 1
+        uint8_t Key = 60;       // MIDI key: 60 = C4, 69 = A4 (440 Hz)
+        bool On = true;         // Note On / Note Off
+        float Velocity = 0.8f;  // 0..1 (Note On)
+    };
+
+    // A block's note events, in frame order (events at the same frame keep the order they were added in). A block holds at most
+    // kMaxNotesPerBlock events; Add drops the rest and returns false.
+    struct AudioNotes
+    {
+        uint32_t Count = 0;
+        AudioNoteEvent Events[kMaxNotesPerBlock] = {};
+
+        bool Add(const AudioNoteEvent& event)
+        {
+            if (Count == kMaxNotesPerBlock)
+                return false;
+            uint32_t i = Count++;
+            while (i > 0 && Events[i - 1].Frame > event.Frame)
+            {
+                Events[i] = Events[i - 1];
+                --i;
+            }
+            Events[i] = event;
+            return true;
+        }
+        bool Any() const { return Count > 0; }
+        void Clear() { Count = 0; }
     };
 
     struct AudioTriggers
@@ -64,6 +99,9 @@ namespace NoxAudio
         const NodeGraphCurve* Curve(const std::string& name) const;
         const AudioClip* Clip(uint64_t handle) const;
         AudioClipStream* CreateStream();
+        // Lists another instance's clip streams as this instance's too (an Instrument node's voices), so whoever fills this
+        // instance's streams (GetStreams) fills those.
+        void ShareStreams(const AudioGraphInstance& inner);
         int32_t ParameterIndex(const std::string& name) const;
         float SampleRate() const { return m_SampleRate; }
         uint32_t VoiceSeed() const { return m_Seed; }
@@ -87,6 +125,7 @@ namespace NoxAudio
         int32_t Int(uint32_t input) const;
         bool Bool(uint32_t input) const;
         const AudioTriggers& Trigger(uint32_t input) const;
+        const AudioNotes& Notes(uint32_t input) const;
         bool IsConnected(uint32_t input) const;
 
         float* AudioOut(uint32_t output) const;
@@ -94,6 +133,7 @@ namespace NoxAudio
         void SetInt(uint32_t output, int32_t value) const;
         void SetBool(uint32_t output, bool value) const;
         AudioTriggers& TriggerOut(uint32_t output) const;
+        AudioNotes& NotesOut(uint32_t output) const;
 
         uint32_t Frames() const { return kAudioGraphBlockFrames; }
         float SampleRate() const;
@@ -126,6 +166,9 @@ namespace NoxAudio
         void (*Destroy)(void* state) = nullptr;
         void (*Init)(void* state, AudioNodeSetup& setup) = nullptr;
         void (*Process)(AudioNodeRun& run) = nullptr;
+        // Optional: puts a node's state back as Construct + Init left it, without allocating (AudioGraphInstance::Restart). Nodes
+        // without it are destroyed, constructed and initialised again.
+        void (*Restart)(void* state, AudioNodeSetup& setup) = nullptr;
     };
 
     void RegisterAudioNodeImpl(const std::string& typeName, const AudioNodeImpl& impl);
@@ -179,9 +222,11 @@ namespace NoxAudio
         std::vector<uint32_t> m_PinSlots;
         std::vector<Constant> m_Constants;
         std::vector<uint32_t> m_OutputTriggerSlots;
+        std::vector<uint32_t> m_OutputNoteSlots;
         uint32_t m_AudioSlots = 0;
         uint32_t m_ValueSlots = 0;
         uint32_t m_TriggerSlots = 0;
+        uint32_t m_NoteSlots = 0;
         size_t m_StateBytes = 0;
         std::vector<Parameter> m_Parameters;
         int32_t m_OutputNode = -1;
@@ -203,6 +248,11 @@ namespace NoxAudio
         void FireParameter(int32_t index, uint32_t frame = 0);
         void SetConstant(uint32_t slot, float value) { if (slot < m_Values.size()) m_Values[slot] = value; }
         void SetVoicePitch(float pitch) { m_VoicePitch = pitch; }
+        // Starts the instance again as a new one with this seed (parameters back to their defaults, every node's state as new),
+        // reusing its memory: an Instrument node's pooled voices start notes this way on the mixer thread. Clip players get the
+        // streams they had back (nothing new to fill). Nothing is allocated unless a node has no Restart hook and allocates in its
+        // Init (it is destroyed and initialised again).
+        void Restart(uint32_t seed);
         bool Process();
         const float* Left() const { return m_Left.data(); }
         const float* Right() const { return m_Right.data(); }
@@ -214,6 +264,7 @@ namespace NoxAudio
         float* AudioSlot(uint32_t slot) { return m_Audio.data() + static_cast<size_t>(slot) * kAudioGraphBlockFrames; }
         float& ValueSlot(uint32_t slot) { return m_Values[slot]; }
         AudioTriggers& TriggerSlot(uint32_t slot) { return m_Triggers[slot]; }
+        AudioNotes& NoteSlot(uint32_t slot) { return m_Notes[slot]; }
 
     private:
         friend class AudioNodeRun;
@@ -228,12 +279,17 @@ namespace NoxAudio
         std::vector<float> m_Audio;
         std::vector<float> m_Values;
         std::vector<AudioTriggers> m_Triggers;
+        std::vector<AudioNotes> m_Notes;
         std::vector<float> m_ParameterValues;
         std::vector<uint16_t> m_ParameterFired; // 0: not fired, else the frame + 1
         std::vector<AudioTriggers> m_ParameterTriggers;
         std::vector<float> m_Left, m_Right;
         std::unique_ptr<std::byte[]> m_State;
         std::vector<std::shared_ptr<AudioClipStream>> m_Streams;
+        std::vector<float> m_ParameterStart; // (the parameters' values at construction: defaults and overrides)
+        size_t m_StreamsReused = 0;          // (during Restart: CreateStream hands out the streams the nodes had, in order)
+        bool m_Restarting = false;
+        void InitNodes(uint32_t seed, bool restart);
     };
 
     inline const float* AudioNodeRun::Audio(uint32_t input) const { return m_Instance->AudioSlot(m_Inputs[input]); }
@@ -241,6 +297,8 @@ namespace NoxAudio
     inline int32_t AudioNodeRun::Int(uint32_t input) const { return static_cast<int32_t>(m_Instance->ValueSlot(m_Inputs[input])); }
     inline bool AudioNodeRun::Bool(uint32_t input) const { return m_Instance->ValueSlot(m_Inputs[input]) != 0.0f; }
     inline const AudioTriggers& AudioNodeRun::Trigger(uint32_t input) const { return m_Instance->TriggerSlot(m_Inputs[input]); }
+    inline const AudioNotes& AudioNodeRun::Notes(uint32_t input) const { return m_Instance->NoteSlot(m_Inputs[input]); }
+    inline AudioNotes& AudioNodeRun::NotesOut(uint32_t output) const { return m_Instance->NoteSlot(m_Outputs[output]); }
     inline float* AudioNodeRun::AudioOut(uint32_t output) const { return m_Instance->AudioSlot(m_Outputs[output]); }
     inline void AudioNodeRun::SetFloat(uint32_t output, float value) const { m_Instance->ValueSlot(m_Outputs[output]) = value; }
     inline void AudioNodeRun::SetInt(uint32_t output, int32_t value) const { m_Instance->ValueSlot(m_Outputs[output]) = static_cast<float>(value); }
@@ -250,6 +308,7 @@ namespace NoxAudio
     std::shared_ptr<const AudioGraphProgram> GetAudioGraphProgram(AssetHandle graph, std::string* outError = nullptr);
 
     void RegisterAudioGraphNodeTypes();
+    void RegisterMusicNodeTypes(); // Note Clip, Instrument (MusicNodes.cpp; RegisterAudioGraphNodeTypes calls it)
     NodeGraph CreateEmptyAudioGraph();
 }
 

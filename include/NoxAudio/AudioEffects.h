@@ -76,7 +76,10 @@ namespace NoxAudio
         float GetParameter(uint32_t index) const { return index < m_Values.size() ? m_Values[index] : 0.0f; }
 
         virtual void Process(float* left, float* right, uint32_t frames, const float* keyLeft = nullptr, const float* keyRight = nullptr) = 0;
-        virtual void Reset() = 0;
+        virtual void Reset() = 0;   // clears what it holds of the sound (delay lines, filter memories): no tail from before
+        // Back to as it was constructed, its parameter values kept: Reset, plus the parameter smoothing and LFO phases. A pooled
+        // instrument voice starting a new note (AudioGraphInstance::Restart) sounds as a new one.
+        virtual void Restart() { Reset(); }
 
         float GetGainReductionDb() const { return m_GainReduction.load(std::memory_order_relaxed); }
 
