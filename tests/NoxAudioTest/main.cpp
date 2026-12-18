@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -358,6 +359,7 @@ namespace
     }
 
 #include "MusicTests.inl"
+#include "MixerTests.inl"
 }
 
 int main()
@@ -371,6 +373,7 @@ int main()
     TestAudioEngineHeadless();
     TestSpatialAudioAndAcousticBake();
     TestMusic();
+    TestMixerNode();
 
     if (g_Failures == 0)
     {

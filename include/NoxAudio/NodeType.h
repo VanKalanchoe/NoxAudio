@@ -40,6 +40,12 @@ namespace NoxAudio
         std::string ParameterType;
         std::unordered_map<std::string, std::vector<std::string>> PropertyEnums;
         std::function<void(const std::unordered_map<std::string, NodeGraphValue>& properties, NodePinList& out)> NodePins;
+        // The type's version (as MetaSounds versions its node classes): raised when its input pins change order, so that a node
+        // saved with an older version is upgraded on load (UpgradeGraphNodes) and its wires stay on the pins they were on.
+        uint32_t Version = 1;
+        // Each older version whose VariableInputs group was different: that group's pin names (the Mixer's version 1: In, Gain).
+        // Its fixed Inputs must be the same as now; a wire goes to the pin of the same name in the current layout.
+        std::vector<std::pair<uint32_t, std::vector<std::string>>> OlderVariableInputs;
     };
 
     inline constexpr const char* kVariableInputCountProperty = "InputCount";
@@ -87,6 +93,13 @@ namespace NoxAudio
     inline constexpr const char* kRerouteNodeType = "Reroute";
     inline constexpr const char* kRerouteTypeProperty = "Type";
     void RegisterRerouteNodeType(const std::string& domain);
+
+    struct NodeGraph;
+
+    // Brings every node of `graph` (and of its sub graphs) saved with an older version of its type (GraphNode::TypeVersion) to the
+    // type's current version: wires into its inputs move to the pins of the same name in the current layout (a pin with no such
+    // name loses its wire). Returns how many nodes it upgraded. A type that is not registered is left alone.
+    uint32_t UpgradeGraphNodes(NodeGraph& graph);
 
     class NodeTypeRegistry
     {

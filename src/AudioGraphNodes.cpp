@@ -1669,15 +1669,21 @@ namespace NoxAudio
 
         // ---- Mixing and routing ---------------------------------------------------------------------------------------------
 
-        // Its inputs, each with a gain (MetaSounds' Mixer): Channels = 1 (In, Gain pairs) or 2 (In Left, In Right, Gain).
+        // Its inputs, each a mixing desk's channel strip: Channels = 1 (In, Gain, Volume, Mute, Solo per input) or 2 (In Left,
+        // In Right, Gain, Volume, Mute, Solo). Gain is linear (MetaSounds' Mixer: 1 = as it comes, for modulation), Volume the
+        // fader in dB (FMOD's / Wwise's channel volume; at or below AudioDSP::kSilenceDb (-80 dB) silent, as the mixer's buses).
+        // Mute and Solo as on a desk (Tracktion Engine's Track::isTrackAudible): while any input is soloed only the soloed ones
+        // are heard, and a muted input is silent soloed or not. Every input's gain is ramped across a block, so a fader move, a
+        // mute or a solo never clicks.
         template <uint32_t Channels>
         struct Mixer
         {
+            static constexpr uint32_t kGroup = Channels + 4;
+            static constexpr uint32_t kGain = Channels, kVolume = Channels + 1, kMute = Channels + 2, kSolo = Channels + 3;
             struct State { Ramp Gains[kMaxGroupInputs]; };
             static void Init(State&, AudioNodeSetup&) {}
             static void Process(AudioNodeRun& run, State& state)
             {
-                constexpr uint32_t group = Channels + 1;
                 float* outs[Channels];
                 for (uint32_t c = 0; c < Channels; ++c)
                 {
@@ -1685,15 +1691,22 @@ namespace NoxAudio
                     std::fill(outs[c], outs[c] + N, 0.0f);
                 }
                 const uint32_t inputs = std::min(run.VariableCount(), kMaxGroupInputs);
+                bool anySolo = false;
+                for (uint32_t i = 0; i < inputs; ++i)
+                    anySolo = anySolo || run.Bool(i * kGroup + kSolo);
                 for (uint32_t i = 0; i < inputs; ++i)
                 {
+                    const bool audible = !run.Bool(i * kGroup + kMute) && (!anySolo || run.Bool(i * kGroup + kSolo));
+                    const float target = audible ? run.Float(i * kGroup + kGain) * AudioDSP::DbToGain(run.Float(i * kGroup + kVolume)) : 0.0f;
                     float gain;
-                    const float step = state.Gains[i].Begin(run.Float(i * group + Channels), gain);
+                    const float step = state.Gains[i].Begin(target, gain);
+                    if (gain == 0.0f && step == 0.0f)
+                        continue;
                     for (uint32_t c = 0; c < Channels; ++c)
                     {
-                        if (!run.IsConnected(i * group + c))
+                        if (!run.IsConnected(i * kGroup + c))
                             continue;
-                        const float* in = run.Audio(i * group + c);
+                        const float* in = run.Audio(i * kGroup + c);
                         float g = gain;
                         for (uint32_t n = 0; n < N; ++n, g += step)
                             outs[c][n] += in[n] * g;
@@ -2250,23 +2263,45 @@ namespace NoxAudio
         Register<EnvelopeFollower>(Desc("Envelope Follower", "Envelopes", { A("In"), F("Attack", 0.01f), F("Release", 0.2f) },
             { { "Value", "Float" }, { "Out", "Audio" } }));
 
-        // Mixing and routing.
+        // Mixing and routing. Mixer / Stereo Mixer version 2 added Volume (dB), Mute and Solo to each input; version 1's inputs were
+        // In, Gain (In Left, In Right, Gain) and its graphs are upgraded on load (their wires stay on their pins, Volume 0 dB).
+        const auto channelStrips = [](NodeTypeDesc& desc, std::vector<NodePinDesc> audioIns)
+        {
+            desc.VariableInputs = std::move(audioIns);
+            std::vector<std::string> version1;
+            for (const NodePinDesc& pin : desc.VariableInputs)
+                version1.push_back(pin.Name);
+            version1.push_back("Gain");
+            desc.VariableInputs.push_back({ "Gain", "Float" });
+            desc.VariableInputs.push_back({ "Volume", "Float" });
+            desc.VariableInputs.push_back({ "Mute", "Bool" });
+            desc.VariableInputs.push_back({ "Solo", "Bool" });
+            desc.VariableInputLiterals["Gain"] = 1.0f;
+            desc.VariableInputLiterals["Volume"] = 0.0f;
+            desc.VariableInputLiterals["Mute"] = false;
+            desc.VariableInputLiterals["Solo"] = false;
+            desc.Version = 2;
+            desc.OlderVariableInputs = { { 1u, std::move(version1) } };
+            Property(desc, kVariableInputCountProperty, int32_t(2));
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                const std::string n = " " + std::to_string(i);
+                Property(desc, ("Gain" + n).c_str(), 1.0f);
+                Property(desc, ("Volume" + n).c_str(), 0.0f);
+                Property(desc, ("Mute" + n).c_str(), false);
+                Property(desc, ("Solo" + n).c_str(), false);
+            }
+            for (uint32_t i = 0; i < kMaxGroupInputs; ++i)
+                desc.PropertyRanges["Volume " + std::to_string(i)] = { AudioDSP::kSilenceDb, 12.0f };
+        };
         {
             NodeTypeDesc desc = Desc("Mixer", "Mixing", {}, monoOut);
-            desc.VariableInputs = { { "In", "Audio" }, { "Gain", "Float" } };
-            desc.VariableInputLiterals["Gain"] = 1.0f;
-            Property(desc, kVariableInputCountProperty, int32_t(2));
-            Property(desc, "Gain 0", 1.0f);
-            Property(desc, "Gain 1", 1.0f);
+            channelStrips(desc, { { "In", "Audio" } });
             Register<Mixer<1>>(std::move(desc));
         }
         {
             NodeTypeDesc desc = Desc("Stereo Mixer", "Mixing", {}, stereoOut);
-            desc.VariableInputs = { { "In Left", "Audio" }, { "In Right", "Audio" }, { "Gain", "Float" } };
-            desc.VariableInputLiterals["Gain"] = 1.0f;
-            Property(desc, kVariableInputCountProperty, int32_t(2));
-            Property(desc, "Gain 0", 1.0f);
-            Property(desc, "Gain 1", 1.0f);
+            channelStrips(desc, { { "In Left", "Audio" }, { "In Right", "Audio" } });
             Register<Mixer<2>>(std::move(desc));
         }
         {

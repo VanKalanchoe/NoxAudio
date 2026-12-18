@@ -51,6 +51,9 @@ namespace NoxAudio
         std::unordered_map<std::string, NodeGraphValue> Properties;
         std::vector<NodeSubGraph> SubGraphs;
         std::vector<NodeTransition> Transitions;
+        // The version of its type the node was saved with (NodeTypeDesc::Version); 0 = the current one (a node made in code or in
+        // the editor). A file that names no version holds version 1. UpgradeGraphNodes brings older ones up to date.
+        uint32_t TypeVersion = 0;
     };
 
     struct GraphLink
