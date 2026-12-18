@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -195,6 +197,35 @@ namespace
 
         std::error_code ec;
         std::filesystem::remove(tempPath, ec);
+
+        // The user's mixer is never written over with defaults: a file that is there but cannot be read stays as it is; Save keeps a
+        // copy (<name>.unreadable.bak) before writing; only a missing file is created; each save keeps the previous file as .bak.
+        std::cout << "[Test] AudioMixer keeps an unreadable file...\n";
+        const std::filesystem::path userPath = std::filesystem::temp_directory_path() / "noxaudio_test_user.nmixer";
+        std::filesystem::path unreadableBak = userPath; unreadableBak += ".unreadable.bak";
+        std::filesystem::path bak = userPath; bak += ".bak";
+        std::filesystem::remove(userPath, ec); std::filesystem::remove(unreadableBak, ec); std::filesystem::remove(bak, ec);
+        const std::string junk = "AudioMixer: [ this is: not { valid";
+        { std::ofstream f(userPath, std::ios::binary); f << junk; }
+        AudioMixer::LoadMixer(userPath, true);
+        auto readAll = [](const std::filesystem::path& p) { std::ifstream f(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(f), {}); };
+        CHECK(readAll(userPath) == junk);                 // load did not touch it
+        CHECK(!std::filesystem::exists(unreadableBak, ec));
+        CHECK(AudioMixer::Save());
+        CHECK(readAll(unreadableBak) == junk);            // kept before the first write
+        AudioMixerData saved;
+        CHECK(DeserializeAudioMixer(userPath, saved));    // and the new file is a valid mixer
+        CHECK(AudioMixer::Save());
+        CHECK(readAll(unreadableBak) == junk);            // not replaced by the second save
+        CHECK(std::filesystem::exists(bak, ec));          // the previous file one step back
+        std::filesystem::path tmp = userPath; tmp += ".tmp";
+        CHECK(!std::filesystem::exists(tmp, ec));
+        std::filesystem::remove(userPath, ec); std::filesystem::remove(unreadableBak, ec); std::filesystem::remove(bak, ec);
+        AudioMixer::LoadMixer(userPath, true);            // missing: created
+        AudioMixerData created;
+        CHECK(DeserializeAudioMixer(userPath, created) && created.FindBus(kAudioBusMaster) != nullptr);
+        std::filesystem::remove(userPath, ec);
+        AudioMixer::SetPath({});
     }
 
     void TestAudioGraph()

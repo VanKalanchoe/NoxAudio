@@ -256,16 +256,43 @@ namespace NoxAudio
         out << YAML::EndMap;
         out << YAML::EndMap;
 
+        // Written next to the file first and then renamed over it, so a crash or a full disk never leaves a half-written mixer; the
+        // file that was there is kept as <name>.bak (one step back).
         std::error_code error;
         if (path.has_parent_path())
             std::filesystem::create_directories(path.parent_path(), error);
-        std::ofstream file(path);
-        if (!file)
+        std::filesystem::path temporary = path;
+        temporary += ".tmp";
         {
-            NOXAUDIO_ERROR("Audio: could not write the mixer {}", path.generic_string());
+            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+            if (!file)
+            {
+                NOXAUDIO_ERROR("Audio: could not write the mixer {}", path.generic_string());
+                return false;
+            }
+            file << out.c_str();
+            file.flush();
+            if (!file)
+            {
+                NOXAUDIO_ERROR("Audio: could not write the mixer {} (disk full?)", path.generic_string());
+                file.close();
+                std::filesystem::remove(temporary, error);
+                return false;
+            }
+        }
+        if (std::filesystem::exists(path, error))
+        {
+            std::filesystem::path backup = path;
+            backup += ".bak";
+            std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing, error);
+        }
+        std::filesystem::rename(temporary, path, error);
+        if (error)
+        {
+            NOXAUDIO_ERROR("Audio: could not replace the mixer {}: {}", path.generic_string(), error.message());
+            std::filesystem::remove(temporary, error);
             return false;
         }
-        file << out.c_str();
         return true;
     }
 
@@ -421,6 +448,7 @@ namespace NoxAudio
             AudioMixerData Data = CreateDefaultAudioMixer();
             std::filesystem::path Path;
             bool Dirty = false;
+            bool Unreadable = false; // the file at Path is there but could not be read: Save keeps a copy before writing
             bool StructureChanged = true;
             bool ValuesChanged = true;
             int32_t EditedSnapshot = -1;
@@ -710,6 +738,7 @@ namespace NoxAudio
     {
         MixerState& state = M();
         AudioMixerData data;
+        state.Unreadable = false;
         if (DeserializeAudioMixer(path, data))
         {
             state.Data = std::move(data);
@@ -717,13 +746,22 @@ namespace NoxAudio
         else
         {
             state.Data = CreateDefaultAudioMixer();
-            if (create && !path.empty())
+            // A new mixer only where there is no file at all (a new project). A file that is there but could not be read (locked,
+            // not valid YAML, a read hook that failed) is the user's work: it is never written over here -- the defaults stay in
+            // memory, and a later Save first copies the file to <name>.unreadable.bak.
+            std::error_code error;
+            const bool onDisk = !path.empty() && (std::filesystem::exists(path, error) || FileExists(path));
+            if (onDisk)
+            {
+                state.Unreadable = true;
+                NOXAUDIO_ERROR("Audio: the mixer {} could not be read; the default buses are used and the file is left as it is "
+                               "(saving the mixer first copies it to {}.unreadable.bak)", path.generic_string(), path.filename().generic_string());
+            }
+            else if (create && !path.empty())
             {
                 if (SerializeAudioMixer(path, state.Data))
                     NOXAUDIO_INFO("Audio: created mixer {}", path.generic_string());
             }
-            else if (!path.empty() && FileExists(path))
-                NOXAUDIO_ERROR("Audio: the mixer {} could not be read; the default buses are used", path.generic_string());
         }
         state.Path = path;
         state.Dirty = false;
@@ -754,6 +792,24 @@ namespace NoxAudio
         MixerState& state = M();
         if (state.Path.empty())
             return false;
+        if (state.Unreadable)
+        {
+            std::error_code error;
+            std::filesystem::path keep = state.Path;
+            keep += ".unreadable.bak";
+            if (std::filesystem::exists(state.Path, error) && !std::filesystem::exists(keep, error))
+            {
+                std::filesystem::copy_file(state.Path, keep, error);
+                if (error)
+                {
+                    NOXAUDIO_ERROR("Audio: the mixer {} was not saved: its unreadable file could not be kept as {} ({})",
+                                   state.Path.generic_string(), keep.generic_string(), error.message());
+                    return false;
+                }
+                NOXAUDIO_WARN("Audio: the unreadable mixer file was kept as {}", keep.generic_string());
+            }
+            state.Unreadable = false;
+        }
         if (!SerializeAudioMixer(state.Path, state.Data))
             return false;
         state.Dirty = false;
