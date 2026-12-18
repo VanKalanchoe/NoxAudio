@@ -1,0 +1,102 @@
+#pragma once
+
+// Notes over time played by audio-graph instruments: the song model the music studio (Nox Studio) and the engine share.
+//
+// An instrument is an audio graph (.naudiograph) with four graph parameters that a song drives once per note:
+//   Frequency (Float, Hz), Velocity (Float, 0..1), Note On (Trigger), Note Off (Trigger).
+// Each note plays on its own instance of the instrument's graph (a voice), started at the note's sample and given Note Off
+// at its end, then left to ring out; voices are summed per track, the track's gain (dB) and pan applied, tracks summed.
+// RenderSong does this offline (no audio device), so a song renders the same on every machine.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "NoxAudio/NodeGraph.h"
+
+namespace NoxAudio
+{
+    // The graph parameters an instrument reads.
+    inline constexpr const char* kInstrumentFrequency = "Frequency";
+    inline constexpr const char* kInstrumentVelocity = "Velocity";
+    inline constexpr const char* kInstrumentNoteOn = "Note On";
+    inline constexpr const char* kInstrumentNoteOff = "Note Off";
+
+    struct MusicNote
+    {
+        double Start = 0.0;   // beats (quarter notes) from the song's start
+        double Length = 1.0;  // beats
+        int32_t Key = 60;     // MIDI key: 60 = C4 (261.63 Hz), 69 = A4 (440 Hz)
+        float Velocity = 0.8f; // 0..1
+    };
+
+    struct MusicTrack
+    {
+        std::string Name;
+        std::string Instrument; // a built-in instrument's name (BuiltInInstrumentNames) or a name the resolver knows
+        float GainDb = 0.0f;
+        float Pan = 0.0f;       // -1 left .. +1 right (equal power)
+        bool Mute = false;
+        bool Drums = false;     // notes pick a drum by key (General MIDI drum keys: 36 kick, 38 snare, 42 closed hat ...)
+        std::vector<MusicNote> Notes;
+    };
+
+    struct MusicSong
+    {
+        std::string Name;
+        double Tempo = 120.0; // beats per minute
+        std::vector<MusicTrack> Tracks;
+
+        double LengthBeats() const;
+        double BeatsToSeconds(double beats) const { return beats * 60.0 / Tempo; }
+    };
+
+    // Built-in instruments, as audio graphs that follow the instrument parameters above:
+    //   "Flute" (STK's physical model, the Flute node), "Square Lead", "Pulse 25", "Triangle Bass" (Oscillator -> ADSR Envelope),
+    //   and the chip drums "Chip Kick", "Chip Snare", "Chip Hat", "Chip Tom" (Oscillator / Noise -> AD Envelope).
+    std::vector<std::string> BuiltInInstrumentNames();
+    bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph);
+
+    // The built-in drum played for a General MIDI drum key (35 - 81); empty for keys it has no drum for.
+    std::string ChipDrumForKey(int32_t key);
+
+    struct MusicRenderSettings
+    {
+        float SampleRate = 48000.0f;
+        float MaxTailSeconds = 4.0f; // a voice is stopped this long after its Note Off at the latest
+        // Looks up instruments that are not built in (e.g. a .naudiograph file the studio loaded); may be empty.
+        std::function<bool(const std::string& name, NodeGraph& outGraph)> ResolveInstrument;
+    };
+
+    struct MusicRenderResult
+    {
+        std::vector<float> Interleaved; // stereo, Left Right Left Right ...
+        uint32_t Frames = 0;
+        uint32_t Voices = 0;
+        float Peak = 0.0f; // the loudest sample before clipping (1.0 = full scale)
+        std::vector<std::string> Warnings;
+    };
+
+    bool RenderSong(const MusicSong& song, const MusicRenderSettings& settings, MusicRenderResult& outResult, std::string& outError);
+
+    // Standard MIDI file (.mid) -> song: one track per MIDI channel that plays notes, channel 10 as drums. Times keep their
+    // real position (tempo changes included): the song's tempo is the file's first tempo and every note is placed in beats of it.
+    // Instruments are picked from the channel's General MIDI program (basses -> Triangle Bass, flutes / pipes -> Flute,
+    // Lead 1 square -> Square Lead, Lead 2 saw -> Pulse 25, others -> Square Lead / Pulse 25 in turn), and can be changed on the returned tracks.
+    bool ImportMidi(const std::filesystem::path& path, MusicSong& outSong, std::string& outError);
+
+    // Song -> Standard MIDI file (format 0, 480 ticks a beat): one channel per track (drums on channel 10), the tempo, a
+    // General MIDI program per instrument (Flute 74, Triangle Bass 34, the others Lead 1 / Lead 2), velocities 1 - 127.
+    bool ExportMidi(const MusicSong& song, const std::filesystem::path& path, std::string& outError);
+
+    // 16-bit PCM WAV, interleaved samples clipped to -1..1.
+    bool WriteWav16(const std::filesystem::path& path, const std::vector<float>& interleaved, uint32_t channels, uint32_t sampleRate,
+                    std::string& outError);
+
+    // Test songs written into the library: "Korobeiniki" (Russian folk song, 1861, public domain: lead, bass, drums),
+    // "Ode to Joy" (Beethoven, 1824, public domain: flute and bass), "Nox Chip Groove" (written for NoxAudio: four chip parts).
+    std::vector<std::string> DemoSongNames();
+    bool MakeDemoSong(const std::string& name, MusicSong& outSong);
+}

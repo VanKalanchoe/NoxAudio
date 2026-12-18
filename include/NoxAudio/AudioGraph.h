@@ -199,7 +199,8 @@ namespace NoxAudio
         AudioGraphInstance& operator=(const AudioGraphInstance&) = delete;
 
         void SetParameter(int32_t index, float value);
-        void FireParameter(int32_t index);
+        // Fires a trigger parameter in the next Process() block, at `frame` (0 .. kAudioGraphBlockFrames - 1) of that block.
+        void FireParameter(int32_t index, uint32_t frame = 0);
         void SetConstant(uint32_t slot, float value) { if (slot < m_Values.size()) m_Values[slot] = value; }
         void SetVoicePitch(float pitch) { m_VoicePitch = pitch; }
         bool Process();
@@ -228,7 +229,7 @@ namespace NoxAudio
         std::vector<float> m_Values;
         std::vector<AudioTriggers> m_Triggers;
         std::vector<float> m_ParameterValues;
-        std::vector<uint8_t> m_ParameterFired;
+        std::vector<uint16_t> m_ParameterFired; // 0: not fired, else the frame + 1
         std::vector<AudioTriggers> m_ParameterTriggers;
         std::vector<float> m_Left, m_Right;
         std::unique_ptr<std::byte[]> m_State;

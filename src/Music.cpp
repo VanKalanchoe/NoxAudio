@@ -1,0 +1,751 @@
+// Songs played by audio-graph instruments (see NoxAudio/Music.h): built-in instruments, the offline renderer (one graph instance
+// per note), Standard MIDI file import (TinyMidiLoader, zlib licence, src/ThirdParty/tml.h), WAV writing and the test songs.
+
+#include "NoxAudio/Music.h"
+
+#include "NoxAudio/AudioGraph.h"
+#include "NoxAudio/NodeGraphTypes.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <initializer_list>
+#include <map>
+#include <memory>
+#include <utility>
+
+#define TML_IMPLEMENTATION
+#define TML_NO_STDIO
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include "ThirdParty/tml.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace NoxAudio
+{
+    namespace
+    {
+        constexpr double kPi = 3.14159265358979323846;
+
+        // ---- Building instrument graphs ---------------------------------------------------------------------------------------
+
+        struct GraphBuilder
+        {
+            NodeGraph Graph = CreateEmptyAudioGraph();
+
+            uint32_t Node(const char* type, std::initializer_list<std::pair<const char*, NodeGraphValue>> properties = {})
+            {
+                GraphNode node;
+                node.Id = Graph.NextNodeId++;
+                node.TypeName = type;
+                for (const auto& [name, value] : properties)
+                    node.Properties[name] = value;
+                Graph.Nodes.push_back(std::move(node));
+                return Graph.Nodes.back().Id;
+            }
+            void Link(uint32_t from, uint32_t fromPin, uint32_t to, uint32_t toPin)
+            {
+                GraphLink link;
+                link.FromNode = from;
+                link.FromPin = fromPin;
+                link.ToNode = to;
+                link.ToPin = toPin;
+                Graph.Links.push_back(std::move(link));
+            }
+            // A graph parameter and the Get node that reads it (its output is pin 0).
+            uint32_t Parameter(const char* name, bool trigger, float value = 0.0f)
+            {
+                GraphParameter parameter;
+                parameter.Name = name;
+                parameter.DefaultValue = value;
+                parameter.IsTrigger = trigger;
+                Graph.Parameters.push_back(parameter);
+                return Node(trigger ? "Get Trigger" : "Get Float", { { kParameterReferenceProperty, std::string(name) } });
+            }
+            void ToOutput(uint32_t node, uint32_t pin, uint32_t finished = 0, uint32_t finishedPin = 0)
+            {
+                Link(node, pin, Graph.OutputNode, 0);
+                Link(node, pin, Graph.OutputNode, 1);
+                if (finished)
+                    Link(finished, finishedPin, Graph.OutputNode, 2);
+            }
+        };
+
+        // Node pins (AudioGraphNodes.cpp): Oscillator in Enabled 0, Frequency 1, Pulse Width 2, Phase Reset 3, out Out 0;
+        // ADSR Envelope in Attack 0, Release 1, Attack Time 2, Decay Time 3, Sustain Level 4, Release Time 5, out Out 0, Value 1,
+        // On Done 2; AD Envelope in Trigger 0, Attack 1, Decay 2, out Out 0, Value 1, On Done 2; Multiply (Audio) / Add (Audio)
+        // in A 0, B 1; Gain in In 0, Gain 1; Map Range in Value 0 ...; One-Pole High Pass in In 0, Frequency 1;
+        // Flute in Frequency 0, Note On 1, Note Off 2, Velocity 3, out Out 0, On Done 1.
+        enum Waveform : int32_t { Sine = 0, Saw = 1, Square = 2, Triangle = 3 };
+
+        // Oscillator -> ADSR Envelope -> Velocity -> level: a chip voice.
+        void ChipSynth(GraphBuilder& b, int32_t waveform, float pulseWidth, float level, float attack, float decay, float sustain, float release)
+        {
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 440.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t noteOff = b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t oscillator = b.Node("Oscillator", { { "Waveform", waveform }, { "Pulse Width", pulseWidth } });
+            const uint32_t envelope = b.Node("ADSR Envelope", { { "Attack Time", attack }, { "Decay Time", decay }, { "Sustain Level", sustain },
+                                                                { "Release Time", release } });
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            const uint32_t loudness = b.Node("Gain");
+            const uint32_t output = b.Node("Gain", { { "Gain", level } });
+            b.Link(frequency, 0, oscillator, 1);
+            b.Link(noteOn, 0, envelope, 0);
+            b.Link(noteOff, 0, envelope, 1);
+            b.Link(oscillator, 0, shaped, 0);
+            b.Link(envelope, 0, shaped, 1);
+            b.Link(shaped, 0, loudness, 0);
+            b.Link(velocity, 0, loudness, 1);
+            b.Link(loudness, 0, output, 0);
+            b.ToOutput(output, 0, envelope, 2);
+        }
+
+        // A drum: `source` (already built) shaped by an AD Envelope started by Note On, Velocity, level.
+        void ChipDrum(GraphBuilder& b, uint32_t source, uint32_t noteOn, uint32_t velocity, float decay, float level)
+        {
+            const uint32_t envelope = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", decay } });
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            const uint32_t loudness = b.Node("Gain");
+            const uint32_t output = b.Node("Gain", { { "Gain", level } });
+            b.Link(noteOn, 0, envelope, 0);
+            b.Link(source, 0, shaped, 0);
+            b.Link(envelope, 0, shaped, 1);
+            b.Link(shaped, 0, loudness, 0);
+            b.Link(velocity, 0, loudness, 1);
+            b.Link(loudness, 0, output, 0);
+            b.ToOutput(output, 0, envelope, 2);
+        }
+
+        float KeyToFrequency(int32_t key) { return 440.0f * std::exp2((static_cast<float>(key) - 69.0f) / 12.0f); }
+
+        // ---- Writing songs in code ------------------------------------------------------------------------------------------
+
+        // Notes one after another: {key, beats}; key 0 is a rest.
+        void Line(MusicTrack& track, double& at, std::initializer_list<std::pair<int32_t, double>> notes, float velocity = 0.8f, double gate = 0.92)
+        {
+            for (const auto& [key, beats] : notes)
+            {
+                if (key > 0)
+                    track.Notes.push_back({ at, beats * gate, key, velocity });
+                at += beats;
+            }
+        }
+
+        // One bar of the common rock beat (kick 1 and 3, snare 2 and 4, closed hat on every eighth) at `bar`.
+        void BasicBeat(MusicTrack& drums, double bar, bool openHatAtEnd = false)
+        {
+            const double at = bar * 4.0;
+            for (double beat : { 0.0, 2.0 })
+                drums.Notes.push_back({ at + beat, 0.25, 36, 0.95f });
+            for (double beat : { 1.0, 3.0 })
+                drums.Notes.push_back({ at + beat, 0.25, 38, 0.85f });
+            for (int i = 0; i < 8; ++i)
+            {
+                const bool open = openHatAtEnd && i == 7;
+                drums.Notes.push_back({ at + i * 0.5, 0.25, open ? 46 : 42, i % 2 == 0 ? 0.7f : 0.5f });
+            }
+        }
+
+        MusicTrack Track(const char* name, const char* instrument, float gainDb, float pan = 0.0f, bool drums = false)
+        {
+            MusicTrack track;
+            track.Name = name;
+            track.Instrument = instrument;
+            track.GainDb = gainDb;
+            track.Pan = pan;
+            track.Drums = drums;
+            return track;
+        }
+
+        // Korobeiniki: Russian folk song (lyrics Nikolay Nekrasov, 1861), public domain. Melody as commonly sung; the bass line
+        // and the drum beat are written for this test.
+        MusicSong Korobeiniki()
+        {
+            MusicSong song;
+            song.Name = "Korobeiniki";
+            song.Tempo = 140.0;
+            MusicTrack lead = Track("Lead", "Square Lead", -4.0f, -0.1f);
+            MusicTrack bass = Track("Bass", "Triangle Bass", -3.0f);
+            MusicTrack drums = Track("Drums", "Chip Drums", -6.0f, 0.0f, true);
+            for (int repeat = 0; repeat < 2; ++repeat)
+            {
+                double at = repeat * 32.0;
+                const double e = 0.5; // an eighth
+                Line(lead, at, { { 76, 2 * e }, { 71, e }, { 72, e }, { 74, 2 * e }, { 72, e }, { 71, e },
+                                 { 69, 2 * e }, { 69, e }, { 72, e }, { 76, 2 * e }, { 74, e }, { 72, e },
+                                 { 71, 3 * e }, { 72, e }, { 74, 2 * e }, { 76, 2 * e },
+                                 { 72, 2 * e }, { 69, 2 * e }, { 69, 4 * e },
+                                 { 0, e }, { 74, 2 * e }, { 77, e }, { 81, 2 * e }, { 79, e }, { 77, e },
+                                 { 76, 3 * e }, { 72, e }, { 76, 2 * e }, { 74, e }, { 72, e },
+                                 { 71, 2 * e }, { 71, e }, { 72, e }, { 74, 2 * e }, { 76, 2 * e },
+                                 { 72, 2 * e }, { 69, 2 * e }, { 69, 4 * e } });
+                const int32_t roots[8] = { 40, 45, 40, 45, 38, 36, 40, 45 }; // E A E A D C E A
+                for (int bar = 0; bar < 8; ++bar)
+                {
+                    const double barStart = repeat * 32.0 + bar * 4.0;
+                    for (int i = 0; i < 8; ++i)
+                        bass.Notes.push_back({ barStart + i * 0.5, 0.45, roots[bar] + (i % 2 ? 12 : 0), 0.8f });
+                    BasicBeat(drums, repeat * 8 + bar, bar % 2 == 1);
+                }
+            }
+            song.Tracks = { lead, bass, drums };
+            return song;
+        }
+
+        // Ode to Joy: Ludwig van Beethoven, Symphony No. 9 (1824), public domain. Melody in C major; the bass is written for
+        // this test.
+        MusicSong OdeToJoy()
+        {
+            MusicSong song;
+            song.Name = "Ode to Joy";
+            song.Tempo = 112.0;
+            MusicTrack flute = Track("Flute", "Flute", 0.0f);
+            MusicTrack bass = Track("Bass", "Triangle Bass", -6.0f);
+            double at = 0.0;
+            auto phraseA = [&](bool endOnC)
+            {
+                Line(flute, at, { { 76, 1 }, { 76, 1 }, { 77, 1 }, { 79, 1 }, { 79, 1 }, { 77, 1 }, { 76, 1 }, { 74, 1 },
+                                  { 72, 1 }, { 72, 1 }, { 74, 1 }, { 76, 1 } });
+                if (endOnC)
+                    Line(flute, at, { { 74, 1.5 }, { 72, 0.5 }, { 72, 2 } });
+                else
+                    Line(flute, at, { { 76, 1.5 }, { 74, 0.5 }, { 74, 2 } });
+            };
+            phraseA(false);
+            phraseA(true);
+            Line(flute, at, { { 74, 1 }, { 74, 1 }, { 76, 1 }, { 72, 1 }, { 74, 1 }, { 76, 0.5 }, { 77, 0.5 }, { 76, 1 }, { 72, 1 },
+                              { 74, 1 }, { 76, 0.5 }, { 77, 0.5 }, { 76, 1 }, { 74, 1 }, { 72, 1 }, { 74, 1 }, { 67, 2 } });
+            phraseA(true);
+            const int32_t halves[16][2] = { { 48, 55 }, { 43, 50 }, { 48, 55 }, { 43, 50 }, { 48, 55 }, { 43, 50 }, { 48, 55 }, { 43, 48 },
+                                            { 43, 50 }, { 48, 55 }, { 43, 50 }, { 48, 43 }, { 48, 55 }, { 43, 50 }, { 48, 55 }, { 43, 48 } };
+            for (int bar = 0; bar < 16; ++bar)
+                for (int h = 0; h < 2; ++h)
+                    bass.Notes.push_back({ bar * 4.0 + h * 2.0, 1.9, halves[bar][h], 0.7f });
+            song.Tracks = { flute, bass };
+            return song;
+        }
+
+        // Nox Chip Groove: written for NoxAudio as a test (Am F C G, arpeggio, bass, lead, drums).
+        MusicSong ChipGroove()
+        {
+            MusicSong song;
+            song.Name = "Nox Chip Groove";
+            song.Tempo = 128.0;
+            MusicTrack lead = Track("Lead", "Square Lead", -4.0f, 0.15f);
+            MusicTrack arp = Track("Arp", "Pulse 25", -11.0f, -0.3f);
+            MusicTrack bass = Track("Bass", "Triangle Bass", -1.0f);
+            MusicTrack drums = Track("Drums", "Chip Drums", -5.0f, 0.0f, true);
+            const int32_t chords[4][3] = { { 69, 72, 76 }, { 65, 69, 72 }, { 67, 72, 76 }, { 67, 71, 74 } }; // Am F C G
+            const int32_t roots[4] = { 45, 41, 48, 43 };
+            const int order[8] = { 0, 1, 2, 1, 0, 1, 2, 1 };
+            for (int bar = 0; bar < 16; ++bar)
+            {
+                const int c = bar % 4;
+                for (int i = 0; i < 16; ++i)
+                    arp.Notes.push_back({ bar * 4.0 + i * 0.25, 0.2, chords[c][order[i % 8]] + (i >= 8 ? 12 : 0), 0.6f });
+                for (int i = 0; i < 8; ++i)
+                    bass.Notes.push_back({ bar * 4.0 + i * 0.5, 0.42, roots[c] + (i % 4 == 3 ? 12 : 0), 0.85f });
+                BasicBeat(drums, bar, bar % 4 == 3);
+            }
+            double at = 16.0; // the lead comes in on bar 5
+            for (int repeat = 0; repeat < 2; ++repeat)
+                Line(lead, at, { { 76, 1 }, { 74, 0.5 }, { 72, 0.5 }, { 74, 1 }, { 76, 1 },
+                                 { 77, 1.5 }, { 76, 0.5 }, { 72, 2 },
+                                 { 79, 1 }, { 76, 1 }, { 72, 0.5 }, { 74, 0.5 }, { 76, 1 },
+                                 { 74, 3 }, { 0, 1 },
+                                 { 76, 1 }, { 81, 1 }, { 79, 0.5 }, { 77, 0.5 }, { 76, 1 },
+                                 { 77, 1 }, { 72, 1 }, { 77, 1 }, { 81, 1 },
+                                 { 79, 1.5 }, { 77, 0.5 }, { 76, 1 }, { 74, 1 },
+                                 { 71, 1 }, { 74, 1 }, { 79, 2 } },
+                     0.8f, 0.9);
+            lead.Notes.erase(std::remove_if(lead.Notes.begin(), lead.Notes.end(), [](const MusicNote& n) { return n.Start >= 64.0; }), lead.Notes.end());
+            song.Tracks = { lead, arp, bass, drums };
+            return song;
+        }
+    }
+
+    double MusicSong::LengthBeats() const
+    {
+        double end = 0.0;
+        for (const MusicTrack& track : Tracks)
+            for (const MusicNote& note : track.Notes)
+                end = std::max(end, note.Start + note.Length);
+        return end;
+    }
+
+    std::vector<std::string> BuiltInInstrumentNames()
+    {
+        return { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat", "Chip Tom", "Chip Cymbal" };
+    }
+
+    bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph)
+    {
+        GraphBuilder b;
+        if (name == "Flute")
+        {
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 440.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t noteOff = b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t flute = b.Node("Flute");
+            b.Link(frequency, 0, flute, 0);
+            b.Link(noteOn, 0, flute, 1);
+            b.Link(noteOff, 0, flute, 2);
+            b.Link(velocity, 0, flute, 3);
+            b.ToOutput(flute, 0);
+        }
+        else if (name == "Square Lead")
+            ChipSynth(b, Square, 0.5f, 0.22f, 0.004f, 0.12f, 0.6f, 0.06f);
+        else if (name == "Pulse 25")
+            ChipSynth(b, Square, 0.25f, 0.18f, 0.002f, 0.08f, 0.4f, 0.05f);
+        else if (name == "Triangle Bass")
+            ChipSynth(b, Triangle, 0.5f, 0.45f, 0.003f, 0.05f, 0.9f, 0.04f);
+        else if (name == "Chip Kick" || name == "Chip Tom")
+        {
+            // A sine (kick) or triangle (tom) whose pitch falls fast: an AD Envelope's Value mapped to the frequency.
+            const bool kick = name == "Chip Kick";
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 110.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t sweep = b.Node("AD Envelope", { { "Attack", 0.0005f }, { "Decay", kick ? 0.06f : 0.12f } });
+            const uint32_t oscillator = b.Node("Oscillator", { { "Waveform", kick ? int32_t(Sine) : int32_t(Triangle) } });
+            b.Link(noteOn, 0, sweep, 0);
+            if (kick)
+            {
+                // 170 Hz falling to 45 Hz
+                const uint32_t pitch = b.Node("Map Range", { { "Out Min", 45.0f }, { "Out Max", 170.0f } });
+                b.Link(sweep, 1, pitch, 0);
+                b.Link(pitch, 0, oscillator, 1);
+            }
+            else
+            {
+                // tom: the note's frequency, starting 1.5x higher
+                const uint32_t ratio = b.Node("Map Range", { { "Out Min", 1.0f }, { "Out Max", 1.5f } });
+                const uint32_t multiply = b.Node("Multiply");
+                b.Link(sweep, 1, ratio, 0);
+                b.Link(frequency, 0, multiply, 0);
+                b.Link(ratio, 0, multiply, 1);
+                b.Link(multiply, 0, oscillator, 1);
+            }
+            ChipDrum(b, oscillator, noteOn, velocity, kick ? 0.32f : 0.28f, kick ? 0.95f : 0.6f);
+        }
+        else if (name == "Chip Snare")
+        {
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            b.Parameter(kInstrumentFrequency, false, 180.0f);
+            b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t noise = b.Node("Noise");
+            const uint32_t highPass = b.Node("One-Pole High Pass", { { "Frequency", 900.0f } });
+            const uint32_t tone = b.Node("Oscillator", { { "Waveform", int32_t(Triangle) }, { "Frequency", 185.0f } });
+            const uint32_t toneEnvelope = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.07f } });
+            const uint32_t toneShaped = b.Node("Multiply (Audio)");
+            const uint32_t mix = b.Node("Add (Audio)");
+            b.Link(noise, 0, highPass, 0);
+            b.Link(noteOn, 0, toneEnvelope, 0);
+            b.Link(tone, 0, toneShaped, 0);
+            b.Link(toneEnvelope, 0, toneShaped, 1);
+            b.Link(highPass, 0, mix, 0);
+            b.Link(toneShaped, 0, mix, 1);
+            ChipDrum(b, mix, noteOn, velocity, 0.17f, 0.42f);
+        }
+        else if (name == "Chip Hat" || name == "Chip Open Hat" || name == "Chip Cymbal")
+        {
+            const float decay = name == "Chip Hat" ? 0.045f : name == "Chip Open Hat" ? 0.28f : 0.9f;
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            b.Parameter(kInstrumentFrequency, false, 8000.0f);
+            b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t noise = b.Node("Noise");
+            const uint32_t highPass = b.Node("One-Pole High Pass", { { "Frequency", name == "Chip Cymbal" ? 4500.0f : 7000.0f } });
+            b.Link(noise, 0, highPass, 0);
+            ChipDrum(b, highPass, noteOn, velocity, decay, name == "Chip Cymbal" ? 0.22f : 0.3f);
+        }
+        else
+            return false;
+        outGraph = std::move(b.Graph);
+        return true;
+    }
+
+    std::string ChipDrumForKey(int32_t key)
+    {
+        switch (key)
+        {
+        case 35: case 36: return "Chip Kick";
+        case 37: case 38: case 39: case 40: return "Chip Snare";
+        case 42: case 44: return "Chip Hat";
+        case 46: return "Chip Open Hat";
+        case 41: case 43: case 45: case 47: case 48: case 50: return "Chip Tom";
+        case 49: case 51: case 52: case 53: case 55: case 57: case 59: return "Chip Cymbal";
+        default: return {};
+        }
+    }
+
+    bool RenderSong(const MusicSong& song, const MusicRenderSettings& settings, MusicRenderResult& out, std::string& outError)
+    {
+        out = {};
+        if (song.Tempo <= 0.0 || settings.SampleRate < 8000.0f)
+        {
+            outError = "The song needs a tempo above 0 and a sample rate of at least 8000 Hz.";
+            return false;
+        }
+        const double rate = settings.SampleRate;
+        std::vector<float> mix;
+        auto grow = [&](size_t frames)
+        {
+            if (mix.size() < frames * 2)
+                mix.resize(frames * 2, 0.0f);
+        };
+
+        struct Instrument
+        {
+            std::shared_ptr<AudioGraphProgram> Program;
+            int32_t Frequency = -1, Velocity = -1, NoteOn = -1, NoteOff = -1;
+        };
+        std::map<std::string, Instrument> instruments;
+        auto instrumentFor = [&](const std::string& name, Instrument*& outInstrument) -> bool
+        {
+            auto found = instruments.find(name);
+            if (found == instruments.end())
+            {
+                NodeGraph graph;
+                if (!MakeBuiltInInstrument(name, graph) && !(settings.ResolveInstrument && settings.ResolveInstrument(name, graph)))
+                {
+                    outError = "Unknown instrument \"" + name + "\".";
+                    return false;
+                }
+                std::vector<AssetHandle> missing;
+                std::string error;
+                Instrument instrument;
+                instrument.Program = AudioGraphProgram::Build(graph, missing, error);
+                if (!instrument.Program)
+                {
+                    outError = "Instrument \"" + name + "\" does not build: " + error;
+                    return false;
+                }
+                instrument.Frequency = instrument.Program->FindParameter(kInstrumentFrequency);
+                instrument.Velocity = instrument.Program->FindParameter(kInstrumentVelocity);
+                instrument.NoteOn = instrument.Program->FindParameter(kInstrumentNoteOn);
+                instrument.NoteOff = instrument.Program->FindParameter(kInstrumentNoteOff);
+                if (instrument.NoteOn < 0)
+                {
+                    outError = "Instrument \"" + name + "\" has no \"Note On\" trigger parameter.";
+                    return false;
+                }
+                found = instruments.emplace(name, std::move(instrument)).first;
+            }
+            outInstrument = &found->second;
+            return true;
+        };
+
+        uint32_t skipped = 0;
+        for (size_t t = 0; t < song.Tracks.size(); ++t)
+        {
+            const MusicTrack& track = song.Tracks[t];
+            if (track.Mute)
+                continue;
+            const float gain = std::pow(10.0f, track.GainDb / 20.0f);
+            const double angle = (std::clamp(track.Pan, -1.0f, 1.0f) + 1.0) * kPi / 4.0;
+            const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
+            const float right = gain * static_cast<float>(std::sin(angle) * std::sqrt(2.0));
+            for (size_t n = 0; n < track.Notes.size(); ++n)
+            {
+                const MusicNote& note = track.Notes[n];
+                const std::string name = track.Drums ? ChipDrumForKey(note.Key) : track.Instrument;
+                if (name.empty())
+                {
+                    ++skipped;
+                    continue;
+                }
+                Instrument* instrument = nullptr;
+                if (!instrumentFor(name, instrument))
+                    return false;
+                const uint64_t start = static_cast<uint64_t>(std::llround(std::max(0.0, song.BeatsToSeconds(note.Start)) * rate));
+                const uint64_t length = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(song.BeatsToSeconds(note.Length) * rate)));
+                const uint64_t off = start + length;
+                const uint64_t last = off + static_cast<uint64_t>(settings.MaxTailSeconds * rate);
+                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + n * 7919u + 1u);
+                AudioGraphInstance voice(instrument->Program, settings.SampleRate, seed, nullptr);
+                voice.SetParameter(instrument->Frequency, KeyToFrequency(note.Key));
+                voice.SetParameter(instrument->Velocity, std::clamp(note.Velocity, 0.0f, 1.0f));
+                voice.FireParameter(instrument->NoteOn, 0);
+                bool offSent = instrument->NoteOff < 0;
+                uint32_t quietBlocks = 0;
+                ++out.Voices;
+                for (uint64_t at = start; at < last; at += kAudioGraphBlockFrames)
+                {
+                    if (!offSent && off < at + kAudioGraphBlockFrames)
+                    {
+                        voice.FireParameter(instrument->NoteOff, static_cast<uint32_t>(off - at));
+                        offSent = true;
+                    }
+                    const bool alive = voice.Process();
+                    grow(at + kAudioGraphBlockFrames);
+                    float blockPeak = 0.0f;
+                    float* target = mix.data() + at * 2;
+                    for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
+                    {
+                        const float l = voice.Left()[i], r = voice.Right()[i];
+                        target[i * 2] += l * left;
+                        target[i * 2 + 1] += r * right;
+                        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+                    }
+                    if (!alive)
+                        break;
+                    if (at + kAudioGraphBlockFrames > off)
+                    {
+                        quietBlocks = blockPeak < 1.0e-4f ? quietBlocks + 1 : 0;
+                        if (quietBlocks >= 4)
+                            break;
+                    }
+                }
+            }
+        }
+        if (skipped)
+            out.Warnings.push_back(std::to_string(skipped) + " drum notes skipped: no chip drum for their key (General MIDI keys 35 - 59 are played).");
+
+        // Trim the silent end, keep a quarter second.
+        size_t frames = mix.size() / 2;
+        while (frames > 0 && std::fabs(mix[frames * 2 - 2]) < 1.0e-5f && std::fabs(mix[frames * 2 - 1]) < 1.0e-5f)
+            --frames;
+        frames = std::min(mix.size() / 2, frames + static_cast<size_t>(rate * 0.25));
+        mix.resize(frames * 2);
+        for (float v : mix)
+            out.Peak = std::max(out.Peak, std::fabs(v));
+        if (out.Peak > 1.0f)
+            out.Warnings.push_back("The mix peaks at " + std::to_string(20.0f * std::log10(out.Peak)).substr(0, 5) +
+                                   " dB above full scale and will clip: lower the tracks' Gain (dB).");
+        out.Frames = static_cast<uint32_t>(frames);
+        out.Interleaved = std::move(mix);
+        return true;
+    }
+
+    bool ImportMidi(const std::filesystem::path& path, MusicSong& outSong, std::string& outError)
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+        {
+            outError = "Cannot open " + path.string();
+            return false;
+        }
+        std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        tml_message* first = tml_load_memory(bytes.data(), static_cast<int>(bytes.size()));
+        if (!first)
+        {
+            outError = path.filename().string() + " is not a Standard MIDI file TinyMidiLoader can read.";
+            return false;
+        }
+
+        MusicSong song;
+        song.Name = path.stem().string();
+        for (tml_message* m = first; m; m = m->next)
+            if (m->type == TML_SET_TEMPO)
+            {
+                const int microseconds = tml_get_tempo_value(m);
+                if (microseconds > 0)
+                    song.Tempo = 60000000.0 / microseconds;
+                break;
+            }
+        const double beatsPerMs = song.Tempo / 60000.0;
+
+        struct HeldNote { unsigned int Time; float Velocity; };
+        struct Channel { int Program = -1; std::map<int, HeldNote> Held; std::vector<MusicNote> Notes; };
+        Channel channels[16];
+        unsigned int end = 0;
+        auto release = [&](Channel& channel, int key, unsigned int time)
+        {
+            const auto found = channel.Held.find(key);
+            if (found == channel.Held.end())
+                return;
+            const double startBeats = found->second.Time * beatsPerMs;
+            const double lengthBeats = std::max(1.0, static_cast<double>(time - found->second.Time)) * beatsPerMs;
+            channel.Notes.push_back({ startBeats, lengthBeats, key, found->second.Velocity });
+            channel.Held.erase(found);
+        };
+        for (tml_message* m = first; m; m = m->next)
+        {
+            end = std::max(end, m->time);
+            Channel& channel = channels[m->channel & 15];
+            const int key = static_cast<unsigned char>(m->key) & 0x7f;
+            const int velocity = static_cast<unsigned char>(m->velocity) & 0x7f;
+            if (m->type == TML_PROGRAM_CHANGE && channel.Program < 0)
+                channel.Program = static_cast<unsigned char>(m->program) & 0x7f;
+            else if (m->type == TML_NOTE_ON && velocity > 0)
+            {
+                release(channel, key, m->time); // a repeated key ends the one still held
+                channel.Held[key] = { m->time, velocity / 127.0f };
+            }
+            else if (m->type == TML_NOTE_OFF || (m->type == TML_NOTE_ON && velocity == 0))
+                release(channel, key, m->time);
+        }
+        tml_free(first);
+
+        int melodic = 0;
+        for (int c = 0; c < 16; ++c)
+        {
+            Channel& channel = channels[c];
+            while (!channel.Held.empty())
+                release(channel, channel.Held.begin()->first, end);
+            if (channel.Notes.empty())
+                continue;
+            std::sort(channel.Notes.begin(), channel.Notes.end(), [](const MusicNote& a, const MusicNote& b) { return a.Start < b.Start; });
+            MusicTrack track;
+            track.Notes = std::move(channel.Notes);
+            track.GainDb = -6.0f;
+            const int program = std::max(channel.Program, 0);
+            if (c == 9)
+            {
+                track.Name = "Channel 10 (drums)";
+                track.Instrument = "Chip Drums";
+                track.Drums = true;
+            }
+            else
+            {
+                track.Name = "Channel " + std::to_string(c + 1) + " (program " + std::to_string(program + 1) + ")";
+                // General MIDI program families (1-based in the spec, 0-based here): 32-39 bass, 72-79 pipe (flute, recorder ...).
+                if (program >= 32 && program <= 39)
+                    track.Instrument = "Triangle Bass";
+                else if (program >= 72 && program <= 79)
+                    track.Instrument = "Flute";
+                else if (program == 80)
+                    track.Instrument = "Square Lead";
+                else if (program == 81)
+                    track.Instrument = "Pulse 25";
+                else
+                    track.Instrument = (melodic++ % 2 == 0) ? "Square Lead" : "Pulse 25";
+            }
+            song.Tracks.push_back(std::move(track));
+        }
+        if (song.Tracks.empty())
+        {
+            outError = path.filename().string() + " has no notes.";
+            return false;
+        }
+        outSong = std::move(song);
+        return true;
+    }
+
+    bool WriteWav16(const std::filesystem::path& path, const std::vector<float>& interleaved, uint32_t channels, uint32_t sampleRate, std::string& outError)
+    {
+        std::ofstream file(path, std::ios::binary);
+        if (!file)
+        {
+            outError = "Cannot write " + path.string();
+            return false;
+        }
+        const uint32_t dataBytes = static_cast<uint32_t>(interleaved.size() * 2);
+        auto u32 = [&](uint32_t v) { file.put(char(v & 0xff)); file.put(char((v >> 8) & 0xff)); file.put(char((v >> 16) & 0xff)); file.put(char((v >> 24) & 0xff)); };
+        auto u16 = [&](uint32_t v) { file.put(char(v & 0xff)); file.put(char((v >> 8) & 0xff)); };
+        file.write("RIFF", 4); u32(36 + dataBytes); file.write("WAVE", 4);
+        file.write("fmt ", 4); u32(16); u16(1); u16(channels); u32(sampleRate); u32(sampleRate * channels * 2); u16(channels * 2); u16(16);
+        file.write("data", 4); u32(dataBytes);
+        for (float v : interleaved)
+        {
+            const int32_t s = static_cast<int32_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+            u16(static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(s))));
+        }
+        if (!file)
+        {
+            outError = "Writing " + path.string() + " failed.";
+            return false;
+        }
+        return true;
+    }
+
+    bool ExportMidi(const MusicSong& song, const std::filesystem::path& path, std::string& outError)
+    {
+        constexpr double kTicksPerBeat = 480.0;
+        struct Event { uint32_t Tick; int Order; std::vector<uint8_t> Bytes; };
+        std::vector<Event> events;
+        const uint32_t tempo = static_cast<uint32_t>(std::lround(60000000.0 / std::max(song.Tempo, 1.0)));
+        events.push_back({ 0, 0, { 0xFF, 0x51, 0x03, uint8_t(tempo >> 16), uint8_t(tempo >> 8), uint8_t(tempo) } });
+        int nextChannel = 0;
+        for (const MusicTrack& track : song.Tracks)
+        {
+            int channel = 9;
+            if (!track.Drums)
+            {
+                if (nextChannel == 9)
+                    ++nextChannel;
+                if (nextChannel > 15)
+                {
+                    outError = "A MIDI file holds 15 instrument channels; the song has more tracks.";
+                    return false;
+                }
+                channel = nextChannel++;
+                // General MIDI programs, 0-based: 73 Flute, 33 Electric Bass (finger), 80 Lead 1 (square), 81 Lead 2 (sawtooth).
+                const int program = track.Instrument == "Flute" ? 73 : track.Instrument == "Triangle Bass" ? 33 : track.Instrument == "Pulse 25" ? 81 : 80;
+                events.push_back({ 0, 1, { uint8_t(0xC0 | channel), uint8_t(program) } });
+            }
+            for (const MusicNote& note : track.Notes)
+            {
+                const uint32_t on = static_cast<uint32_t>(std::lround(std::max(0.0, note.Start) * kTicksPerBeat));
+                const uint32_t off = std::max(on + 1, static_cast<uint32_t>(std::lround((note.Start + note.Length) * kTicksPerBeat)));
+                const uint8_t key = static_cast<uint8_t>(std::clamp(note.Key, 0, 127));
+                const uint8_t velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(note.Velocity * 127.0f)), 1, 127));
+                events.push_back({ on, 3, { uint8_t(0x90 | channel), key, velocity } });
+                events.push_back({ off, 2, { uint8_t(0x80 | channel), key, 0 } }); // offs before ons on the same tick
+            }
+        }
+        std::stable_sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.Tick != b.Tick ? a.Tick < b.Tick : a.Order < b.Order; });
+
+        std::vector<uint8_t> data;
+        uint32_t tick = 0;
+        for (const Event& e : events)
+        {
+            uint32_t delta = e.Tick - tick;
+            tick = e.Tick;
+            uint8_t buffer[5];
+            int count = 0;
+            buffer[count++] = uint8_t(delta & 0x7F);
+            while (delta >>= 7)
+                buffer[count++] = uint8_t(0x80 | (delta & 0x7F));
+            while (count)
+                data.push_back(buffer[--count]);
+            data.insert(data.end(), e.Bytes.begin(), e.Bytes.end());
+        }
+        data.insert(data.end(), { 0x00, 0xFF, 0x2F, 0x00 });
+
+        std::ofstream file(path, std::ios::binary);
+        if (!file)
+        {
+            outError = "Cannot write " + path.string();
+            return false;
+        }
+        auto u32 = [&](uint32_t v) { const char b[4] = { char(v >> 24), char(v >> 16), char(v >> 8), char(v) }; file.write(b, 4); };
+        auto u16 = [&](uint32_t v) { const char b[2] = { char(v >> 8), char(v) }; file.write(b, 2); };
+        file.write("MThd", 4); u32(6); u16(0); u16(1); u16(static_cast<uint32_t>(kTicksPerBeat));
+        file.write("MTrk", 4); u32(static_cast<uint32_t>(data.size()));
+        file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!file)
+        {
+            outError = "Writing " + path.string() + " failed.";
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<std::string> DemoSongNames() { return { "Korobeiniki", "Ode to Joy", "Nox Chip Groove" }; }
+
+    bool MakeDemoSong(const std::string& name, MusicSong& outSong)
+    {
+        if (name == "Korobeiniki")
+            outSong = Korobeiniki();
+        else if (name == "Ode to Joy")
+            outSong = OdeToJoy();
+        else if (name == "Nox Chip Groove")
+            outSong = ChipGroove();
+        else
+            return false;
+        return true;
+    }
+}

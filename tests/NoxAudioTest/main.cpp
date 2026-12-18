@@ -1,5 +1,6 @@
 #include <NoxAudio/NoxAudio.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -355,6 +356,8 @@ namespace
 
         SpatialAudio::Shutdown();
     }
+
+#include "MusicTests.inl"
 }
 
 int main()
@@ -367,6 +370,7 @@ int main()
     TestAudioGraph();
     TestAudioEngineHeadless();
     TestSpatialAudioAndAcousticBake();
+    TestMusic();
 
     if (g_Failures == 0)
     {

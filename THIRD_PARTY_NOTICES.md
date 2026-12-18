@@ -13,6 +13,16 @@ https://miniaud.io
 Copyright (c) 2017 Sean Barrett.  
 https://github.com/nothings/stb
 
+### The Synthesis ToolKit in C++ (STK) — MIT-style License (algorithm port)
+Copyright (c) 1995-2023 Perry R. Cook and Gary P. Scavone.  
+https://github.com/thestk/stk  
+The audio graph's **Flute** node (`src/AudioGraphNodes.cpp`) is a port of STK's `Flute` physical model (`src/Flute.cpp`, `JetTable`, `DelayL`, `OnePole`, `PoleZero`, `ADSR`); no STK files are bundled. STK's licence asks that modifications be sent to its developers (not binding).
+
+### TinyMidiLoader (`tml.h`) — zlib License
+Copyright (C) 2017, 2018, 2020 Bernhard Schelling.  
+https://github.com/schellingb/TinySoundFont  
+Bundled unmodified as `src/ThirdParty/tml.h` (commit a3621a19c6504885cd9583e6e26c35bc954fc8ec); reads Standard MIDI files for `ImportMidi` (`src/Music.cpp`). The zlib licence text is kept at the top of the file.
+
 ### Steam Audio — Apache License 2.0 (+ Bundled Third-Party Components)
 Copyright (c) Valve Corporation.  
 https://valvesoftware.github.io/steam-audio/

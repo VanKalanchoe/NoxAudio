@@ -612,10 +612,10 @@ namespace NoxAudio
             m_ParameterValues[index] = value;
     }
 
-    void AudioGraphInstance::FireParameter(int32_t index)
+    void AudioGraphInstance::FireParameter(int32_t index, uint32_t frame)
     {
         if (index >= 0 && index < static_cast<int32_t>(m_ParameterFired.size()))
-            m_ParameterFired[index] = 1;
+            m_ParameterFired[index] = static_cast<uint16_t>(std::min(frame, kAudioGraphBlockFrames - 1) + 1);
     }
 
     bool AudioGraphInstance::Process()
@@ -628,7 +628,7 @@ namespace NoxAudio
             m_ParameterTriggers[i].Clear();
             if (m_ParameterFired[i])
             {
-                m_ParameterTriggers[i].Add(0);
+                m_ParameterTriggers[i].Add(m_ParameterFired[i] - 1u);
                 m_ParameterFired[i] = 0;
             }
         }

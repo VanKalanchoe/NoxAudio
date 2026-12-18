@@ -792,6 +792,158 @@ namespace NoxAudio
             }
         };
 
+        // A flute played by physics, not by recordings: STK's Flute (Perry R. Cook and Gary P. Scavone, The Synthesis ToolKit,
+        // MIT licence, src/Flute.cpp): a digital waveguide (Karjalainen, Smith et al.). Breath pressure (an envelope with breath
+        // noise and vibrato) drives a jet delay line and the jet's cubic non-linearity (x^3 - x, clipped to +-1); the bore is a
+        // second delay line whose end reflects back through a one-pole low pass. Pitch is the bore's length. STK's values are kept:
+        // reflections 0.5, the filter pole 0.7 - 0.1 * 22050 / rate, the envelope (attack to 1 at Velocity * 0.02 a sample, decay
+        // in 10 ms to 0.8, release at Velocity * 0.02 a sample), output 0.3 * (Velocity + 0.001); STK's per-sample rates assume
+        // 44.1 kHz, so they are scaled by 44100 / sample rate. Delay lines are fixed (no allocation on the mixer thread): the
+        // lowest note is about 35 Hz at 48 kHz (70 Hz at 96 kHz).
+        struct Flute
+        {
+            static constexpr uint32_t kDelayLength = 2048;
+            struct DelayLine
+            {
+                std::array<float, kDelayLength> Buffer {};
+                uint32_t Write = 0;
+                float Last = 0.0f;
+                // STK's DelayL: write the input, read `delay` samples back with linear interpolation.
+                float Tick(float input, float delay)
+                {
+                    Buffer[Write] = input;
+                    float read = static_cast<float>(Write) - delay;
+                    while (read < 0.0f)
+                        read += static_cast<float>(kDelayLength);
+                    const uint32_t index = static_cast<uint32_t>(read) % kDelayLength;
+                    const float alpha = read - std::floor(read);
+                    Last = Buffer[index] * (1.0f - alpha) + Buffer[(index + 1) % kDelayLength] * alpha;
+                    Write = (Write + 1) % kDelayLength;
+                    return Last;
+                }
+            };
+            struct State
+            {
+                DelayLine Bore, Jet;
+                float FilterLast = 0.0f;               // one-pole low pass
+                float DcIn = 0.0f, DcOut = 0.0f;       // DC blocker (STK PoleZero::setBlockZero(0.99))
+                double VibratoPhase = 0.0;
+                uint8_t Stage = 0;                     // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
+                float Envelope = 0.0f;
+                float AttackRate = 0.0f, ReleaseRate = 0.0f;
+                float MaxPressure = 0.0f, OutputGain = 0.0f;
+                Ramp Frequency;
+                Random Rng;
+            };
+            static void Init(State& state, AudioNodeSetup& setup) { state.Rng.Seed(SeedOf(setup)); }
+            // STK's model plays sharp (its source: "the tuning is still not perfect"): about 24 cents, more as the note nears the
+            // sample rate. Measured offline (pitch by autocorrelation, C4 - C#7 at 44.1 / 48 / 96 kHz) and taken off the bore length:
+            // 24 + 12000 * (frequency / rate)^2 cents leaves every note within 3.5 cents.
+            static constexpr float kSharpCents = 24.0f;
+            static constexpr float kSharpCurve = 12000.0f;
+
+            // The bore delay for a note (STK Flute::setFrequency): overblown (x 0.66666), minus the low pass's phase delay and one
+            // sample; the jet delay is that times the Jet Ratio.
+            static float BoreDelay(float frequency, float pole, float sampleRate)
+            {
+                const float wanted = std::max(frequency, 1.0f);
+                const float relative = wanted / sampleRate;
+                const float sharpCents = kSharpCents + kSharpCurve * relative * relative;
+                const float played = wanted * 0.66666f * std::exp2(-sharpCents / 1200.0f);
+                const float omega = kTwoPi * std::min(played, sampleRate * 0.5f) / sampleRate;
+                const float phaseDelay = std::atan2(pole * std::sin(omega), 1.0f - pole * std::cos(omega)) / omega;
+                return std::clamp(sampleRate / played - phaseDelay - 1.0f, 1.0f, static_cast<float>(kDelayLength - 2));
+            }
+
+            static void Process(AudioNodeRun& run, State& state)
+            {
+                float* out = run.AudioOut(0);
+                const float sampleRate = run.SampleRate();
+                const float rateScale = 44100.0f / sampleRate;
+                const float pole = 0.7f - 0.1f * 22050.0f / sampleRate;
+                const float dcPole = std::pow(0.99f, rateScale); // STK's 0.99 at 44.1 kHz, the same cutoff at any rate
+                const float velocity = std::clamp(run.Float(3), 0.0f, 1.0f);
+                const float noiseGain = std::clamp(run.Float(4), 0.0f, 1.0f);
+                const float vibratoStep = std::max(run.Float(5), 0.0f) / sampleRate;
+                const float vibratoGain = std::clamp(run.Float(6), 0.0f, 1.0f);
+                const float jetRatio = std::clamp(run.Float(7), 0.05f, 1.0f);
+                constexpr float kSustain = 0.8f;
+                const float decayRate = (1.0f - kSustain) / (0.01f * sampleRate);
+
+                float frequency;
+                const float frequencyStep = state.Frequency.Begin(std::max(run.Float(0), 1.0f) * run.VoicePitch(), frequency);
+                float delay = BoreDelay(frequency, pole, sampleRate);
+                const float delayStep = (BoreDelay(frequency + frequencyStep * N, pole, sampleRate) - delay) / static_cast<float>(N);
+
+                Event events[kMaxTriggersPerBlock * 2];
+                const uint32_t count = MergeEvents(run.Trigger(1), run.Trigger(2), events);
+                uint32_t next = 0;
+                for (uint32_t n = 0; n < N; ++n, delay += delayStep)
+                {
+                    while (next < count && events[next].Frame == n)
+                    {
+                        if (events[next].Kind == 0) // Note On (STK noteOn -> startBlowing(1.1 + 0.2 v, 0.02 v))
+                        {
+                            state.MaxPressure = (1.1f + velocity * 0.2f) / 0.8f;
+                            state.AttackRate = velocity * 0.02f * rateScale;
+                            state.OutputGain = velocity + 0.001f;
+                            state.Stage = 1;
+                        }
+                        else if (state.Stage != 0) // Note Off (STK noteOff -> stopBlowing(0.02 v))
+                        {
+                            state.ReleaseRate = std::max(velocity, 0.05f) * 0.02f * rateScale;
+                            state.Stage = 4;
+                        }
+                        ++next;
+                    }
+                    switch (state.Stage)
+                    {
+                    case 1:
+                        state.Envelope += state.AttackRate;
+                        if (state.Envelope >= 1.0f)
+                        {
+                            state.Envelope = 1.0f;
+                            state.Stage = 2;
+                        }
+                        break;
+                    case 2:
+                        state.Envelope -= decayRate;
+                        if (state.Envelope <= kSustain)
+                        {
+                            state.Envelope = kSustain;
+                            state.Stage = 3;
+                        }
+                        break;
+                    case 4:
+                        state.Envelope -= state.ReleaseRate;
+                        if (state.Envelope <= 0.0f)
+                        {
+                            state.Envelope = 0.0f;
+                            state.Stage = 0;
+                            run.TriggerOut(1).Add(n);
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+
+                    float breath = state.MaxPressure * state.Envelope;
+                    breath += breath * (noiseGain * state.Rng.Bipolar() + vibratoGain * std::sin(kTwoPi * static_cast<float>(state.VibratoPhase)));
+                    state.VibratoPhase += vibratoStep;
+                    state.VibratoPhase -= std::floor(state.VibratoPhase);
+
+                    state.FilterLast = (1.0f - pole) * state.Bore.Last + pole * state.FilterLast;
+                    const float reflected = -state.FilterLast;
+                    float pressure = state.Jet.Tick(breath - 0.5f * reflected, delay * jetRatio);
+                    pressure = std::clamp(pressure * (pressure * pressure - 1.0f), -1.0f, 1.0f); // the jet (STK JetTable)
+                    const float blocked = pressure - state.DcIn + dcPole * state.DcOut;
+                    state.DcIn = pressure;
+                    state.DcOut = blocked;
+                    out[n] = 0.3f * state.Bore.Tick(blocked + 0.5f * reflected, delay) * state.OutputGain;
+                }
+            }
+        };
+
         // ---- Triggers and logic ---------------------------------------------------------------------------------------------
 
         struct OnPlay : NoInit
@@ -1961,6 +2113,14 @@ namespace NoxAudio
             Option(desc, "Type", { "White", "Pink", "Brown" });
             Property(desc, "Seed", int32_t(-1));
             Register<Noise>(std::move(desc));
+        }
+        {
+            // Inputs as STK's Flute controls: Breath Noise (noise gain), Vibrato Rate / Depth, Jet Ratio (STK's range 0.08 - 0.56).
+            NodeTypeDesc desc = Desc("Flute", "Sources",
+                { F("Frequency", 440.0f), T("Note On"), T("Note Off"), F("Velocity", 0.8f, 0.0f, 1.0f), F("Breath Noise", 0.15f, 0.0f, 0.4f),
+                  F("Vibrato Rate", 5.925f, 0.0f, 12.0f), F("Vibrato Depth", 0.05f, 0.0f, 0.4f), F("Jet Ratio", 0.32f, 0.08f, 0.56f) },
+                { { "Out", "Audio" }, { "On Done", "Trigger" } });
+            Register<Flute>(std::move(desc));
         }
 
         // Triggers and logic.
