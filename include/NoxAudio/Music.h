@@ -36,7 +36,7 @@ namespace NoxAudio
     {
         std::string Name;
         std::string Instrument; // a built-in instrument's name (BuiltInInstrumentNames) or a name the resolver knows
-        float GainDb = 0.0f;
+        float GainDb = 0.0f;    // at or below AudioDSP::kSilenceDb (-80 dB) silent, as the Mixer node's Volume
         float Pan = 0.0f;       // -1 left .. +1 right (equal power)
         bool Mute = false;
         bool Drums = false;     // notes pick a drum by key (General MIDI drum keys: 36 kick, 38 snare, 42 closed hat ...)

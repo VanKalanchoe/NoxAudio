@@ -3,6 +3,7 @@
 
 #include "NoxAudio/Music.h"
 
+#include "NoxAudio/AudioDSP.h"
 #include "NoxAudio/AudioGraph.h"
 #include "NoxAudio/NodeGraphTypes.h"
 
@@ -585,7 +586,7 @@ namespace NoxAudio
                 continue;
             if (track.Mute && !settings.UnityTrackMix)
                 continue;
-            const float gain = settings.UnityTrackMix ? 1.0f : std::pow(10.0f, track.GainDb / 20.0f);
+            const float gain = settings.UnityTrackMix ? 1.0f : AudioDSP::DbToGain(track.GainDb); // at or below -80 dB silent, as a fader
             const double angle = ((settings.UnityTrackMix ? 0.0f : std::clamp(track.Pan, -1.0f, 1.0f)) + 1.0) * kPi / 4.0;
             const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
             const float right = gain * static_cast<float>(std::sin(angle) * std::sqrt(2.0));
