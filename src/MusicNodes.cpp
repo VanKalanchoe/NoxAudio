@@ -71,7 +71,8 @@ namespace NoxAudio
             static void Init(State& state, AudioNodeSetup& setup)
             {
                 std::string error;
-                ParseNoteClipText(setup.String("Note List"), state.Notes, error);
+                if (!ParseNoteClipText(setup.String("Note List"), state.Notes, error))
+                    NOXAUDIO_WARN("Audio: a Note Clip's Note List: {} (the notes before it play)", error);
                 state.Held.assign(state.Notes.size(), 0);
                 const float length = setup.Float("Length", 0.0f);
                 state.LengthBeats = length > 0.0f ? length : NoteClipLoopBeats(state.Notes);

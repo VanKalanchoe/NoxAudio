@@ -607,10 +607,25 @@
             }
             loop->Recompile();
             AudioGraphRegistry::Register(loopId, loop);
+            // (one warning, however many voices the clip starts: the nested voices are never made)
+            std::vector<std::string> logs;
+            SetLogCallback([&](LogLevel level, std::string_view message) { if (level == LogLevel::Warn) logs.emplace_back(message); });
             const std::vector<float> looped = graphClip(loopId);
+            SetLogCallback(nullptr);
             CHECK(looped.size() == blocks * B && loudest(looped, 0, looped.size()) == 0.0f);
+            CHECK(logs.size() == 1 && logs[0].find("inside itself") != std::string::npos);
             AudioGraphRegistry::Unregister(squareId);
             AudioGraphRegistry::Unregister(loopId);
+        }
+
+        // 12c. A Note List with a mistake: one warning naming the note, and the notes before it play (as ParseNoteClipText keeps).
+        {
+            std::vector<std::string> logs;
+            SetLogCallback([&](LogLevel level, std::string_view message) { if (level == LogLevel::Warn) logs.emplace_back(message); });
+            const std::vector<float> wrong = RenderClip("Square Lead", "0 1 C4; 1 1 H4; 2 1 E4", 8, VoiceMode::Poly, blocks);
+            SetLogCallback(nullptr);
+            CHECK(logs.size() == 1 && logs[0].find("Note List") != std::string::npos && logs[0].find("H4") != std::string::npos);
+            CHECK(MaxDifference(wrong, RenderClip("Square Lead", "0 1 C4", 8, VoiceMode::Poly, blocks)) == 0.0f);
         }
 
         // 13. Note Clip timing and Loop: a looping clip plays its notes again every Length beats (one bar here), at the frame.
