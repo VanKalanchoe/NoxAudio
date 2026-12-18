@@ -567,6 +567,52 @@
             CHECK(!fromClip.empty() && SameBits(fromClip, direct));
         }
 
+        // 12b. Instrument = Graph: a .naudiograph asset with the instrument parameters plays as the built-in one does; a graph not
+        //      loaded yet is asked for (Build's missing list); a graph whose Instrument node plays that graph stays silent (no
+        //      endless voices).
+        {
+            const AudioGraphId squareId = 0x5A11AD0001ull, loopId = 0x5A11AD0002ull, absentId = 0x5A11AD0003ull;
+            Ref<NodeGraphAsset> square = CreateRef<NodeGraphAsset>();
+            MakeBuiltInInstrument("Square Lead", square->Graph);
+            square->Recompile();
+            AudioGraphRegistry::Register(squareId, square);
+            auto graphClip = [&](uint64_t handle, std::vector<AssetHandle>* missing = nullptr)
+            {
+                MixerTestGraph g;
+                const uint32_t clip = g.Add("Note Clip", { { "Note List", std::string("0 1 C4; 0 1 E4") } });
+                const uint32_t player = g.Add("Instrument", { { "Instrument", InstrumentChoice("Graph") }, { "Graph", handle } });
+                g.Link(clip, 0, player, 0);
+                g.Link(player, 0, g.Graph.OutputNode, 0);
+                if (missing)
+                {
+                    std::string error;
+                    CHECK(AudioGraphProgram::Build(g.Graph, *missing, error) == nullptr && !error.empty());
+                    return std::vector<float>();
+                }
+                return RenderGraphBlocks(g.Graph, blocks).Left;
+            };
+            CHECK(MaxDifference(graphClip(squareId), RenderClip("Square Lead", "0 1 C4; 0 1 E4", 8, VoiceMode::Poly, blocks)) < 1e-6f);
+            std::vector<AssetHandle> missing;
+            graphClip(absentId, &missing);
+            CHECK(missing.size() == 1 && missing[0] == AssetHandle(absentId));
+
+            Ref<NodeGraphAsset> loop = CreateRef<NodeGraphAsset>();
+            {
+                MixerTestGraph g;
+                const uint32_t clip = g.Add("Note Clip", { { "Note List", std::string("0 1 C4") } });
+                const uint32_t player = g.Add("Instrument", { { "Instrument", InstrumentChoice("Graph") }, { "Graph", uint64_t(loopId) } });
+                g.Link(clip, 0, player, 0);
+                g.Link(player, 0, g.Graph.OutputNode, 0);
+                loop->Graph = g.Graph;
+            }
+            loop->Recompile();
+            AudioGraphRegistry::Register(loopId, loop);
+            const std::vector<float> looped = graphClip(loopId);
+            CHECK(looped.size() == blocks * B && loudest(looped, 0, looped.size()) == 0.0f);
+            AudioGraphRegistry::Unregister(squareId);
+            AudioGraphRegistry::Unregister(loopId);
+        }
+
         // 13. Note Clip timing and Loop: a looping clip plays its notes again every Length beats (one bar here), at the frame.
         {
             MixerTestGraph g;

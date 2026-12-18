@@ -9,6 +9,7 @@
 // until its graph finishes or has been silent for four blocks; only then is it free again.
 
 #include "NoxAudio/AudioGraph.h"
+#include "AudioLogInternal.h"
 #include "NoxAudio/Music.h"
 #include "NoxAudio/NodeGraphAsset.h"
 #include "NoxAudio/NodeType.h"
@@ -42,6 +43,7 @@ namespace NoxAudio
             impl.Destroy = [](void* memory) { static_cast<State*>(memory)->~State(); };
             impl.Init = [](void* memory, AudioNodeSetup& setup) { Node::Init(*static_cast<State*>(memory), setup); };
             impl.Process = [](AudioNodeRun& run) { Node::Process(run, *static_cast<State*>(run.State)); };
+            impl.Restart = [](void* memory, AudioNodeSetup& setup) { Node::Restart(*static_cast<State*>(memory), setup); };
             RegisterAudioNodeImpl(desc.TypeName, impl);
             NodeTypeRegistry::Register(std::move(desc));
         }
@@ -73,6 +75,21 @@ namespace NoxAudio
                 state.Held.assign(state.Notes.size(), 0);
                 const float length = setup.Float("Length", 0.0f);
                 state.LengthBeats = length > 0.0f ? length : NoteClipLoopBeats(state.Notes);
+                if (!state.Notes.empty())
+                {
+                    state.Frequency = KeyFrequency(state.Notes.front().Key);
+                    state.Velocity = state.Notes.front().Velocity;
+                }
+            }
+
+            // A pooled voice starting again (AudioGraphInstance::Restart): from the top, the notes kept (nothing allocated).
+            static void Restart(State& state, AudioNodeSetup&)
+            {
+                std::fill(state.Held.begin(), state.Held.end(), uint8_t(0));
+                state.HeldCount = 0;
+                state.Beat = 0.0;
+                state.Playing = false;
+                state.Started = false;
                 if (!state.Notes.empty())
                 {
                     state.Frequency = KeyFrequency(state.Notes.front().Key);
@@ -287,13 +304,24 @@ namespace NoxAudio
 
             static void Init(State& state, AudioNodeSetup& setup)
             {
-                // An instrument graph that holds an Instrument node playing it would build forever: stop at a depth.
-                static thread_local int depth = 0;
-                if (depth > 8)
-                    return;
-                ++depth;
                 const std::vector<std::string> choices = InstrumentChoices();
                 const int32_t choice = std::clamp(setup.Int("Instrument", kDefaultInstrumentChoice), 0, static_cast<int32_t>(choices.size()) - 1);
+                // The graphs whose voices are being made on this thread: an instrument graph whose Instrument node plays that same
+                // graph (directly or through others) would make voices forever, and every level multiplies the voices, so an
+                // Instrument plays nothing then, or when three instrument graphs are already nested.
+                static thread_local std::vector<uint64_t> making;
+                static thread_local bool warned = false; // (once per outermost Instrument, not once per voice)
+                if (making.empty())
+                    warned = false;
+                const uint64_t graph = choices[choice] == kGraphChoice ? setup.Handle("Graph") : 0;
+                if (graph != 0 && (std::find(making.begin(), making.end(), graph) != making.end() || making.size() >= 3))
+                {
+                    if (!warned)
+                        NOXAUDIO_WARN("Audio: an Instrument node plays the graph {} inside itself (or nested too deep); it stays silent", graph);
+                    warned = true;
+                    return;
+                }
+                making.push_back(graph);
                 std::fill(std::begin(state.DrumSound), std::end(state.DrumSound), int8_t(-1));
                 if (choices[choice] == kChipDrums)
                 {
@@ -332,7 +360,21 @@ namespace NoxAudio
                     }
                 state.Candidates.resize(state.Pool.size());
                 state.CandidateVoice.resize(state.Pool.size());
-                --depth;
+                making.pop_back();
+            }
+
+            // The Instrument inside a pooled voice's graph starting again: every voice silent and free, the pool kept (its voices
+            // are made once, in Init; nothing is allocated here).
+            static void Restart(State& state, AudioNodeSetup& setup)
+            {
+                for (Voice& voice : state.Pool)
+                {
+                    voice.Active = voice.Held = voice.Fading = voice.Fresh = false;
+                    voice.QuietBlocks = 0;
+                    voice.FadeGain = 1.0f;
+                }
+                state.Counter = 0;
+                state.Seed = setup.VoiceSeed();
             }
 
             static void StartFade(Voice& voice, uint32_t frame)

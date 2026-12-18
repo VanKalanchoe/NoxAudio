@@ -383,6 +383,31 @@ namespace NoxAudio
         std::vector<std::pair<AssetHandle, uint32_t>> dependencies;
         InlineContext context{ outMissing, outError, dependencies, {} };
         const bool inlined = InlineGraphNodes(sourceGraph, graph, context);
+        // Graphs a node plays as its voices (an Instrument node's Graph): not inlined, but loaded before the graph builds (missing
+        // ones are asked for, as clips are) and dependencies, so a change to one builds this graph again.
+        const size_t missingBefore = outMissing.size();
+        if (inlined)
+            for (const GraphNode& node : graph.Nodes)
+            {
+                const NodeTypeDesc* type = NodeTypeRegistry::Find(graph.Domain, node.TypeName);
+                if (!type || node.TypeName == kGraphNodeType)
+                    continue;
+                for (const auto& [name, hint] : type->PropertyAssetTypeHints)
+                {
+                    if (hint != "AssetType::AudioGraph")
+                        continue;
+                    const auto found = node.Properties.find(name);
+                    const uint64_t* handle = found != node.Properties.end() ? std::get_if<uint64_t>(&found->second) : nullptr;
+                    if (!handle || *handle == 0)
+                        continue;
+                    const Ref<NodeGraphAsset> played = AudioGraphRegistry::Get(AssetHandle(*handle));
+                    if (!played || played->GetType() != AssetType::AudioGraph)
+                        outMissing.push_back(AssetHandle(*handle));
+                    else
+                        dependencies.emplace_back(AssetHandle(*handle), played->CompileVersion);
+                }
+            }
+        const bool graphMissing = outMissing.size() > missingBefore;
         if (outDependencies)
             *outDependencies = std::move(dependencies);
         if (!inlined)
@@ -403,7 +428,7 @@ namespace NoxAudio
         }
         if (!outMissing.empty())
         {
-            outError = "loading its clips";
+            outError = graphMissing ? "loading the graphs its Instrument nodes play" : "loading its clips";
             return nullptr;
         }
 
