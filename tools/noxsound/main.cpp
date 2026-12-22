@@ -28,7 +28,7 @@ namespace
     constexpr const char* kUsage =
         "noxsound build <file or folder>... [--out <folder>] [--rate 48000] [--only <name>]\n"
         "    Renders every .nsfx (each sound to <name>.wav) and .nsong (to <name>.flac, a layer to <name>.<layer>.flac), beside the\n"
-        "    file or into --out. Files that come out the same are left alone.\n"
+        "    file or into --out. Files that come out the same are left alone. --only also shows the octave bands and a song's tracks one by one.\n"
         "noxsound check <file or folder>...\n"
         "    Measures sound files: length, loudness, peak, DC, loop seam and the octave bands. (loop seam: up to 1 it does not click)\n"
         "noxsound preset <name> [--seed 1] [--count 1] [--out <file.nsfx>]\n"
@@ -193,6 +193,15 @@ namespace
             }
             const std::string name = file.stem().string();
             Print(name, result.Interleaved, 2, arguments.Rate, result.LimitedDb, !arguments.Only.empty());
+            if (!arguments.Only.empty()) // how loud each track is by itself, before the song's loudness: what to balance the mix by
+                for (size_t t = 0; t < song.Tracks.size(); ++t)
+                {
+                    MusicRenderSettings alone = settings;
+                    MusicRenderResult track;
+                    alone.OnlyTrack = static_cast<int32_t>(t);
+                    if (RenderSong(song, alone, track, error))
+                        Print("  - " + song.Tracks[t].Name, track.Interleaved, 2, arguments.Rate, 0.0f, true);
+                }
             for (const std::string& warning : result.Warnings)
                 std::printf("    %s\n", warning.c_str());
             ++rendered;
