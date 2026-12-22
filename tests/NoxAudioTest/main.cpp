@@ -395,6 +395,7 @@ namespace
 #include "MixerTests.inl"
 #include "PolyphonyTests.inl"
 #include "GameAudioTests.inl"
+#include "TrackEffectTests.inl"
 }
 
 int main()
@@ -416,6 +417,7 @@ int main()
     TestFlacAndFinishing();
     TestVoicesOffline();
     TestMusicPlayer();
+    TestTrackEffects();
 
     if (g_Failures == 0)
     {

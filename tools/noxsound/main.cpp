@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -31,6 +32,8 @@ namespace
         "    file or into --out. Files that come out the same are left alone. --only also shows the octave bands and a song's tracks one by one.\n"
         "noxsound check <file or folder>...\n"
         "    Measures sound files: length, loudness, peak, DC, loop seam and the octave bands. (loop seam: up to 1 it does not click)\n"
+        "noxsound compare <folder> <folder>\n"
+        "    How far apart the files of the same names sound: the difference, loudness and octave bands in dB.\n"
         "noxsound preset <name> [--seed 1] [--count 1] [--out <file.nsfx>]\n"
         "    New sounds of a kind, as text: change them by hand, or build them as they are.\n"
         "noxsound mutate <file.nsfx> [--sound <name>] [--amount 0.1] [--seed 1] [--count 4] [--out <file.nsfx>]\n"
@@ -219,6 +222,53 @@ namespace
         return failed ? 1 : 0;
     }
 
+    // Two folders with files of the same names: how far apart they sound (after a change of the library or of an instrument).
+    int Compare(const Arguments& arguments)
+    {
+        if (arguments.Files.size() != 2)
+        {
+            std::fprintf(stderr, "error: compare needs two folders (or files)\n");
+            return 2;
+        }
+        std::vector<fs::path> files;
+        if (!Collect({ arguments.Files[0] }, { ".wav", ".flac", ".ogg", ".mp3" }, files))
+            return 1;
+        std::printf("%-28s %12s %10s %14s\n", "file", "difference", "loudness", "octave bands");
+        std::printf("%-28s %12s %10s %14s\n", "", "dB", "dB", "within dB");
+        for (const fs::path& file : files)
+        {
+            const fs::path other = fs::is_directory(arguments.Files[1]) ? fs::path(arguments.Files[1]) / file.filename() : fs::path(arguments.Files[1]);
+            const auto a = AudioClip::Load(file, AudioLoadType::DecompressOnLoad), b = AudioClip::Load(other, AudioLoadType::DecompressOnLoad);
+            if (!a || !b || a->GetChannels() != b->GetChannels() || a->GetSampleRate() != b->GetSampleRate())
+            {
+                std::printf("%-28s %12s\n", file.stem().string().c_str(), "missing");
+                continue;
+            }
+            const std::vector<float>& x = a->GetSamples();
+            const std::vector<float>& y = b->GetSamples();
+            double difference = 0.0, whole = 1e-20;
+            for (size_t i = 0; i < std::max(x.size(), y.size()); ++i)
+            {
+                const double p = i < x.size() ? x[i] : 0.0, q = i < y.size() ? y[i] : 0.0;
+                difference += (p - q) * (p - q);
+                whole += p * p;
+            }
+            const uint32_t channels = a->GetChannels(), rate = a->GetSampleRate();
+            const std::vector<float> bandsA = MeasureOctaveBands(x, channels, rate), bandsB = MeasureOctaveBands(y, channels, rate);
+            const float loudest = *std::max_element(bandsA.begin(), bandsA.end());
+            float bands = 0.0f;
+            for (size_t i = 0; i < bandsA.size(); ++i)
+                if (bandsA[i] > loudest - 40.0f)
+                    bands = std::max(bands, std::fabs(bandsA[i] - bandsB[i]));
+            const float loudness = MeasureAudio(y, channels, rate).EffectLoudnessLufs - MeasureAudio(x, channels, rate).EffectLoudnessLufs;
+            if (difference == 0.0)
+                std::printf("%-28s %12s\n", file.stem().string().c_str(), "same");
+            else
+                std::printf("%-28s %12.1f %10.2f %14.2f\n", file.stem().string().c_str(), 10.0 * std::log10(difference / whole), loudness, bands);
+        }
+        return 0;
+    }
+
     int Check(const Arguments& arguments)
     {
         std::vector<fs::path> files;
@@ -362,6 +412,7 @@ int main(int argc, char** argv)
     }
     if (command == "build") return Build(arguments);
     if (command == "check") return Check(arguments);
+    if (command == "compare") return Compare(arguments);
     if (command == "preset") return Preset(arguments);
     if (command == "mutate") return Mutate(arguments);
     if (command == "list") return List();

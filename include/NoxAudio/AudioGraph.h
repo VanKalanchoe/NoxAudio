@@ -250,6 +250,8 @@ namespace NoxAudio
         void FireParameter(int32_t index, uint32_t frame = 0);
         void SetConstant(uint32_t slot, float value) { if (slot < m_Values.size()) m_Values[slot] = value; }
         void SetVoicePitch(float pitch) { m_VoicePitch = pitch; }
+        // What the Bus Input node gives in the next Process(): one block (kAudioGraphBlockFrames) a side, null for silence. The
+        // memory is the caller's and only read in Process(): set it before every one, or it plays the same block again.
         void SetBusInput(const float* left, const float* right) { m_BusInLeft = left; m_BusInRight = right; }
         // Starts the instance again as a new one with this seed (parameters back to their defaults, every node's state as new),
         // reusing its memory: an Instrument node's pooled voices start notes this way on the mixer thread. Clip players get the

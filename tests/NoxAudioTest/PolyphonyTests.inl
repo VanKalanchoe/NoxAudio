@@ -172,6 +172,35 @@
         return out;
     }
 
+    float ResidualDb(const std::vector<float>& a, const std::vector<float>& b) // of a - b under b
+    {
+        double difference = 0.0, whole = 1e-20;
+        for (size_t i = 0; i < std::max(a.size(), b.size()); ++i)
+        {
+            const double x = i < a.size() ? a[i] : 0.0f, y = i < b.size() ? b[i] : 0.0f;
+            difference += (x - y) * (x - y);
+            whole += y * y;
+        }
+        return static_cast<float>(10.0 * std::log10(difference / whole + 1e-20));
+    }
+
+    // An instrument whose effects run once per track instead of once per note. Its chorus and reverb move inside, now all notes
+    // together: not the same samples, but the same sound, so loudness and octave bands are compared.
+    void CheckSharedEffects(const std::string& name, const std::vector<float>& shared, const std::vector<float>& perNote)
+    {
+        const float loudness = MeasureAudio(shared, 2, 48000).LoudnessLufs - MeasureAudio(perNote, 2, 48000).LoudnessLufs;
+        const std::vector<float> a = MeasureOctaveBands(shared, 2, 48000), b = MeasureOctaveBands(perNote, 2, 48000);
+        const float loudest = *std::max_element(b.begin(), b.end());
+        float worst = 0.0f;
+        for (size_t i = 0; i < b.size(); ++i)
+            if (b[i] > loudest - 40.0f)
+                worst = std::max(worst, std::fabs(a[i] - b[i]));
+        std::cout << "  effects once per track, " << name << ": level " << loudness << " dB, octave bands within " << worst << " dB, samples "
+                  << ResidualDb(shared, perNote) << " dB\n";
+        CHECK(std::fabs(loudness) < 0.5f);
+        CHECK(worst < 1.5f);
+    }
+
     void TestPolyphony()
     {
         std::cout << "[Test] Polyphony: Notes wire, Note Clip, Instrument voices / stealing / Mono / Legato, RenderSong voice limits...\n";
@@ -212,7 +241,7 @@
             CHECK(MusicKeyName(60) == "C4" && MusicKeyName(70) == "A#4");
         }
 
-        // 3. RenderSong without stealing is the old renderer, bit for bit: one note of every melodic instrument, a chord, the
+        // 3. RenderSong without stealing is the old renderer, bit for bit (instruments whose effects run once per track: see 3b): one note of every melodic instrument, a chord, the
         //    drums, and every test song (none of them goes over 8 voices on a track).
         {
             std::vector<MusicSong> songs;
@@ -234,6 +263,13 @@
                 const bool rendered = RenderSong(song, settings, result, error);
                 CHECK(rendered && ReferenceRenderSong(song, rate, reference));
                 CHECK(result.StolenVoices == 0);
+                const bool shared = std::any_of(song.Tracks.begin(), song.Tracks.end(), [](const MusicTrack& track)
+                    { return track.Instrument == "Soft Pad" || track.Instrument == "Glass Bell"; });
+                if (shared)
+                {
+                    CheckSharedEffects(song.Name + " " + song.Tracks[0].Instrument, result.Interleaved, reference);
+                    continue;
+                }
                 CHECK(SameBits(result.Interleaved, reference));
                 if (!SameBits(result.Interleaved, reference))
                     std::cerr << "  song \"" << song.Name << "\" (" << (song.Tracks.empty() ? "" : song.Tracks[0].Instrument)

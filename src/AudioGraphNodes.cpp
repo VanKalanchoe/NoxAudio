@@ -49,6 +49,8 @@ namespace NoxAudio
             int64_t StagingStart = 0;
             uint32_t StagingCount = 0;
             bool StarvedThisBlock = false;
+            bool Wrapped = false;   // the loop has gone round: the frame before its start is its last one, not the one before it
+            float Smoothing = 0.0f; // 0 crisp ... 1 smooth, from RateFor
             std::array<float, kStagingFrames * 2> Staging{};
 
             bool Streamed() const { return Clip && !Clip->IsDecoded(); }
@@ -79,6 +81,7 @@ namespace NoxAudio
                 Playing = clip && clip->GetChannels() > 0;
                 Frame = std::max<int64_t>(frame, 0);
                 Fraction = 0.0;
+                Wrapped = false;
                 StagingCount = 0;
                 if (!Playing)
                     return;
@@ -189,7 +192,7 @@ namespace NoxAudio
                                 const int64_t llen = LoopEnd - LoopStart;
                                 if (k >= end)
                                     return LoopStart + (k - end) % llen;
-                                if (k < LoopStart && Frame >= LoopStart)
+                                if (k < LoopStart && Wrapped)
                                     return LoopEnd - 1 - (LoopStart - 1 - k) % llen;
                             }
                             return std::clamp<int64_t>(k, 0, std::max<int64_t>(clipFrames - 1, 0));
@@ -203,27 +206,24 @@ namespace NoxAudio
                         if (i2 >= 0) Get(i2, l2, r2);
                         const float t2 = t * t;
                         const float t3 = t2 * t;
-                        if (rate < 1.0f)
+                        // Catmull-Rom cubic interpolation: crisp, for upward pitch shifting.
+                        float w0 = -0.5f * t3 + t2 - 0.5f * t;
+                        float w1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+                        float w2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+                        float w3 = 0.5f * t3 - 0.5f * t2;
+                        if (Smoothing > 0.0f)
                         {
-                            // C2-continuous Cubic B-spline (smooth Gaussian-like low-pass response: zero slope corners / static).
+                            // C2-continuous Cubic B-spline (smooth Gaussian-like low-pass response: zero slope corners / static) for
+                            // downward shifting, coming in over the first semitone: a vibrato around the clip's own pitch does not
+                            // switch between two sounds, and a clip whose rate is only not the mixer's keeps its highs.
                             const float omt = 1.0f - t;
-                            const float w0 = (omt * omt * omt) * (1.0f / 6.0f);
-                            const float w1 = (3.0f * t3 - 6.0f * t2 + 4.0f) * (1.0f / 6.0f);
-                            const float w2 = (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * (1.0f / 6.0f);
-                            const float w3 = t3 * (1.0f / 6.0f);
-                            left[n] = lm1 * w0 + l0 * w1 + l1 * w2 + l2 * w3;
-                            right[n] = rm1 * w0 + r0 * w1 + r1 * w2 + r2 * w3;
+                            w0 += ((omt * omt * omt) * (1.0f / 6.0f) - w0) * Smoothing;
+                            w1 += ((3.0f * t3 - 6.0f * t2 + 4.0f) * (1.0f / 6.0f) - w1) * Smoothing;
+                            w2 += ((-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * (1.0f / 6.0f) - w2) * Smoothing;
+                            w3 += (t3 * (1.0f / 6.0f) - w3) * Smoothing;
                         }
-                        else
-                        {
-                            // Catmull-Rom cubic interpolation for crisp upward pitch shifting.
-                            const float w0 = -0.5f * t3 + t2 - 0.5f * t;
-                            const float w1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                            const float w2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                            const float w3 = 0.5f * t3 - 0.5f * t2;
-                            left[n] = lm1 * w0 + l0 * w1 + l1 * w2 + l2 * w3;
-                            right[n] = rm1 * w0 + r0 * w1 + r1 * w2 + r2 * w3;
-                        }
+                        left[n] = lm1 * w0 + l0 * w1 + l1 * w2 + l2 * w3;
+                        right[n] = rm1 * w0 + r0 * w1 + r1 * w2 + r2 * w3;
                     }
                     else
                     {
@@ -256,6 +256,7 @@ namespace NoxAudio
                         if (looping)
                         {
                             Frame = LoopStart + (Frame - end) % (LoopEnd - LoopStart);
+                            Wrapped = true;
                             if (looped)
                                 looped->Add(n);
                             if (Streamed())
@@ -278,11 +279,13 @@ namespace NoxAudio
                 }
             }
 
-            float RateFor(const AudioNodeRun& run, float semitones) const
+            float RateFor(const AudioNodeRun& run, float semitones)
             {
                 if (!Clip)
                     return 1.0f;
-                return static_cast<float>(Clip->GetSampleRate()) / run.SampleRate() * SemitonesToRatio(semitones) * run.VoicePitch();
+                const float pitch = SemitonesToRatio(semitones) * run.VoicePitch();
+                Smoothing = std::clamp((1.0f - pitch) / 0.0561257f, 0.0f, 1.0f); // (1 from one semitone down)
+                return static_cast<float>(Clip->GetSampleRate()) / run.SampleRate() * pitch;
             }
         };
 
