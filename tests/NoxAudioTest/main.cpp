@@ -399,6 +399,7 @@ namespace
 #include "GameAudioTests.inl"
 #include "TrackEffectTests.inl"
 #include "SongEditTests.inl"
+#include "NaturalInstrumentTests.inl"
 }
 
 int main()
@@ -422,6 +423,7 @@ int main()
     TestMusicPlayer();
     TestTrackEffects();
     TestSongEdits();
+    TestNaturalInstruments();
 
     if (g_Failures == 0)
     {

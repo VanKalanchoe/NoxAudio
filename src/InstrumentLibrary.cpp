@@ -1997,7 +1997,11 @@ namespace NoxAudio
                 { "FM Bell", { "Pluck & Bell", "Long, glassy frequency-modulated bell" } },
                 { "Studio Kit", { "Drums", "Drum kit with a natural sound, a drum per key (General MIDI)" } },
                 { "Electronic Kit", { "Drums", "Drum machine, a drum per key (General MIDI)" } },
-                { "Hand Drums", { "Drums", "Hand percussion, a drum per key (General MIDI)" } }
+                { "Hand Drums", { "Drums", "Hand percussion, a drum per key (General MIDI)" } },
+                { "Classical Guitar", { "Pluck & Bell", "Nylon strings plucked by a finger, on a wooden body" } },
+                { "Upright Piano", { "Keys", "Soft hammers on two or three strings a note, on a soundboard" } },
+                { "String Ensemble", { "Pad & Strings", "Six players with their own bow, vibrato and tuning" } },
+                { "Hand Percussion", { "Drums", "Drums played by hand, shakers and a wood block (General MIDI)" } }
             };
             InstrumentInfo info;
             info.Name = name;
@@ -2014,22 +2018,33 @@ namespace NoxAudio
             for (const GraphNode& node : graph.Nodes)
             {
                 const NodeTypeDesc* type = NodeTypeRegistry::Find(kAudioGraphDomain, node.TypeName);
-                if (!type || type->Category != "Instruments")
+                // One voice node, or the physical parts one after the other (a kit's parts are many of a kind: they are set in its graph).
+                const bool part = type && type->Category == "Physical";
+                if (!type || (type->Category != "Instruments" && !part) || (part && info.Drums))
                     continue;
-                info.Nodes = node.TypeName;
+                info.Nodes += (info.Nodes.empty() ? "" : ", ") + node.TypeName;
                 for (size_t pin = 0; pin < type->Inputs.size(); ++pin)
                 {
                     const std::string& input = type->Inputs[pin].Name;
                     if (type->Inputs[pin].Type != "Float" || IsWired(graph, node.Id, static_cast<int>(pin)))
                         continue;
-                    InstrumentDial dial = BuiltInDial(input.c_str(), input.c_str(), "", node.TypeName.c_str(), input.c_str(), "", 0.0f, 0.0f);
+                    // (two parts have a dial of the same name: the later one's says whose it is)
+                    const bool taken = std::any_of(info.Dials.begin(), info.Dials.end(), [&](const InstrumentDial& other) { return other.Short == input; });
+                    const std::string shown = taken ? node.TypeName + " " + input : input;
+                    InstrumentDial dial = BuiltInDial(shown.c_str(), shown.c_str(), "", node.TypeName.c_str(), input.c_str(), "", 0.0f, 0.0f);
                     dial.Default = ReadDefault(graph, dial);
                     auto ends = [&](const char* word) { const std::string w = word; return input.size() >= w.size() && input.compare(input.size() - w.size(), w.size(), w) == 0; };
                     if (ends("Attack") || ends("Decay") || ends("Decay 2") || ends("Release") || ends("Delay") || ends("Glide") || input == "Damping")
                         dial.Unit = "s";
                     else if (input == "Cutoff" || ends("Rate"))
                         dial.Unit = "Hz";
-                    else if (input == "Detune" || input == "Vibrato Depth")
+                    else if (input == "Contact Time")
+                        dial.Unit = "ms";
+                    else if (input == "Noise Time")
+                        dial.Unit = "s";
+                    else if (input == "Noise Tone")
+                        dial.Unit = "Hz";
+                    else if (input == "Tension" || input == "Detune" || input == "Vibrato Depth")
                         dial.Unit = "ct";
                     else if (input == "Tune")
                         dial.Unit = "st";
@@ -2040,7 +2055,8 @@ namespace NoxAudio
                     dial.Description = input + " of the " + node.TypeName + " this instrument is made of";
                     info.Dials.push_back(std::move(dial));
                 }
-                break;
+                if (!part)
+                    break;
             }
             return info;
         }
