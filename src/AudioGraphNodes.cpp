@@ -2279,6 +2279,7 @@ namespace NoxAudio
         RegisterEffectNode<AudioEffectType::Phaser>();
         RegisterEffectNode<AudioEffectType::Distortion>();
         RegisterEffectNode<AudioEffectType::Bitcrusher>();
+        RegisterEffectNode<AudioEffectType::AutoPan>();
 
         // Music: Note Clip -> (a Notes wire) -> Instrument.
         RegisterMusicNodeTypes();

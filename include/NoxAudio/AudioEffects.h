@@ -27,6 +27,7 @@ namespace NoxAudio
         Distortion,        // soft / hard clip, foldback, tube; oversampled 2x
         Bitcrusher,
         AcousticReverb,    // Steam Audio's reverb at the listener (baked probes or traced)
+        AutoPan,           // the sound moved left and right by a slow sine
         Count
     };
 

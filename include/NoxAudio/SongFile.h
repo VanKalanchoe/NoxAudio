@@ -8,7 +8,8 @@
 //   Swing: 0.4                     # 0 straight .. 1 triplets; SwingGrid: 0.5 (eighths) or 0.25 (sixteenths)
 //   Humanize: { Time: 8, Velocity: 0.1, Seed: 1 }     # at most ms early or late, at most this much louder or softer
 //   Loop: true                     # the end runs into the start without a seam
-//   Loudness: -18                  # LUFS; Ceiling: -1 (dBFS)
+//   Loudness: -18                  # LUFS; Ceiling: -1 (dBFS); Volume: 1.5 (dB, the master fader; moves the Loudness)
+//                                  # SoftLimit: true bends peaks instead (not together with Loudness or layers)
 //   Reverb: { Decay Time: 2.2 }    # what the tracks' Reverb send goes to, by the Reverb effect's own parameter names
 //   Delay: { Beats: 0.75, Feedback: 0.35 }            # the same for Delay; Beats sets both sides' time
 //   Chords: { verse: "Am:4 F C G/B" }
@@ -29,7 +30,9 @@
 // hightom, crash, ride, shaker, tambourine, cowbell, lowconga, highconga, woodblock, triangle).
 // Play: patterns in order; "*4" four times, "*" until the song ends, "+12" semitones up, "!0.7" velocity times 0.7, "rest:8" beats.
 // Tracks also take Transpose, Gate (a note's sounding part, 0.95), Velocity, Voices, Mode, Mute, Duck { By, Drum, Amount, Beats },
-// Fade "0:-20 16:0" (beat:dB), Effects [ { Chorus: { Rate: 0.6 } } ], Notes (Note Clip text) in place of Play.
+// Fade "0:-20 16:0" (beat:dB), Effects [ { Chorus: { Rate: 0.6 } } ], Notes (Note Clip text) in place of Play, Dials { Attack: 0.2 }
+// (the instrument's, InstrumentLibrary.h), Sample (the Sampler's file, from the song's folder). An effect with "Bypass: true" is kept
+// but not heard. Duck's Drum is a name or a key number. "Studio: { ... }" is Nox Studio's: what it remembers about the song.
 
 #include <filesystem>
 #include <string>
@@ -40,11 +43,17 @@ namespace NoxAudio
 {
     inline constexpr const char* kSongExtension = ".nsong";
 
-    // False with what is wrong and where ("Tracks > Lead > Play: no pattern 'tune2'") in outError.
-    bool ParseSong(const std::string& text, MusicSong& outSong, std::string& outError);
-    bool LoadSong(const std::filesystem::path& path, MusicSong& outSong, std::string& outError);
+    // False with what is wrong and where ("Tracks > Lead > Play: no pattern 'tune2'") in outError. A setting, effect or dial it does
+    // not know is a mistake too; with `keepUnknown` it is kept in the song (its Unknown) and written back by SongText: for an editor,
+    // which must not lose what a newer version wrote.
+    bool ParseSong(const std::string& text, MusicSong& outSong, std::string& outError, bool keepUnknown = false);
+    bool LoadSong(const std::filesystem::path& path, MusicSong& outSong, std::string& outError, bool keepUnknown = false);
     // The song with every track's notes written out (Notes); ParseSong gives the same song back.
     std::string SongText(const MusicSong& song);
+    // The song as a change of the text it was read from: comments, Chords, Patterns and everything that still says the same stay as
+    // they were written; a changed track is written again, with its Play line as long as its notes are the ones that line gives.
+    // `outWrittenOut`: the tracks whose Play line had to become Notes.
+    std::string SongText(const MusicSong& song, const std::string& original, std::vector<std::string>* outWrittenOut = nullptr);
     bool SaveSong(const MusicSong& song, const std::filesystem::path& path, std::string& outError);
 
     // "kick", "hat" ... -> the General MIDI drum key; -1: no such drum.

@@ -7,6 +7,7 @@
 #include "NoxAudio/AudioDSP.h"
 #include "NoxAudio/AudioEffects.h"
 #include "NoxAudio/AudioGraph.h"
+#include "NoxAudio/InstrumentLibrary.h"
 #include "NoxAudio/NodeGraphTypes.h"
 #include "MixInternal.h"
 
@@ -828,7 +829,7 @@ namespace NoxAudio
 
         bool HasMix(const MusicSong& song)
         {
-            return song.Loop || !song.Master.empty() || song.LoudnessLufs < 0.0f ||
+            return song.Loop || !song.Master.empty() || song.LoudnessLufs < 0.0f || song.VolumeDb != 0.0f || song.SoftLimit ||
                    std::any_of(song.Tracks.begin(), song.Tracks.end(), [](const MusicTrack& track)
                    {
                        return !track.Effects.empty() || track.ReverbSendDb > AudioDSP::kSilenceDb || track.DelaySendDb > AudioDSP::kSilenceDb ||
@@ -935,149 +936,210 @@ namespace NoxAudio
             }
             return gain;
         }
+    }
 
-        // The tracks' dry sound (unity gain, centre) -> the finished song and its stems.
-        bool MixSong(const MusicSong& song, std::vector<std::vector<float>>& tracks, float rate, bool finish, MusicRenderResult& out, std::string& outError)
-        {
-            const double beatSeconds = song.BeatsToSeconds(1.0);
-            size_t frames = static_cast<size_t>(std::llround(SongEndBeats(song) * beatSeconds * rate));
-            if (!song.Loop) // room for the longest reverb and echo to die away (the silent end is trimmed)
-            {
-                for (const std::vector<float>& track : tracks)
-                    frames = std::max(frames, track.size() / 2);
-                frames += static_cast<size_t>(rate * 12.0f);
-            }
-            if (frames == 0)
-                return true;
+    MusicSong PerformSong(const MusicSong& song)
+    {
+        MusicSong performed = song;
+        if (song.Swing > 0.0f || song.HumanizeMs > 0.0f || song.HumanizeVelocity > 0.0f)
+            Perform(performed);
+        performed.Swing = performed.HumanizeMs = performed.HumanizeVelocity = 0.0f; // (done: not a second time)
+        return performed;
+    }
 
-            struct Layer
-            {
-                std::string Name;
-                std::vector<float> Mix, Reverb, Delay;
-            };
-            std::vector<Layer> layers = { { "", std::vector<float>(frames * 2), {}, {} } }; // the base first
-            for (size_t t = 0; t < tracks.size(); ++t)
-            {
-                const MusicTrack& track = song.Tracks[t];
-                std::vector<float>& audio = tracks[t];
-                if (audio.empty())
-                    continue;
-                if (song.Loop)
-                    for (size_t i = frames * 2; i < audio.size(); ++i) // what rings on past the end is heard over the start
-                        audio[i % (frames * 2)] += audio[i];
-                audio.resize(frames * 2, 0.0f);
-                for (const MusicEffect& effect : track.Effects)
-                    if (!RunEffect(audio, effect.Type, effect.Parameters, beatSeconds, rate, song.Loop, false, outError))
-                        return false;
+    size_t SongFrames(const MusicSong& song, float sampleRate, size_t longest)
+    {
+        const size_t frames = static_cast<size_t>(std::llround(SongEndBeats(song) * song.BeatsToSeconds(1.0) * sampleRate));
+        // room for the longest reverb and echo to die away (the silent end is trimmed)
+        return song.Loop ? frames : std::max(frames, longest) + static_cast<size_t>(sampleRate * 12.0f);
+    }
 
-                auto layer = std::find_if(layers.begin(), layers.end(), [&](const Layer& l) { return l.Name == track.Layer; });
-                if (layer == layers.end())
-                    layer = layers.insert(layers.end(), { track.Layer, std::vector<float>(frames * 2), {}, {} });
-                const std::vector<float> gain = TrackGain(song, track, frames, rate, song.Loop);
-                const double angle = (std::clamp(track.Pan, -1.0f, 1.0f) + 1.0) * kPi / 4.0;
-                const float left = static_cast<float>(std::cos(angle) * std::sqrt(2.0)), right = static_cast<float>(std::sin(angle) * std::sqrt(2.0));
-                const float toReverb = AudioDSP::DbToGain(track.ReverbSendDb), toDelay = AudioDSP::DbToGain(track.DelaySendDb);
-                if (toReverb > 0.0f)
-                    layer->Reverb.resize(frames * 2, 0.0f);
-                if (toDelay > 0.0f)
-                    layer->Delay.resize(frames * 2, 0.0f);
-                for (size_t i = 0; i < frames; ++i)
-                {
-                    const float l = audio[i * 2] * gain[i] * left, r = audio[i * 2 + 1] * gain[i] * right;
-                    layer->Mix[i * 2] += l;
-                    layer->Mix[i * 2 + 1] += r;
-                    if (toReverb > 0.0f)
-                    {
-                        layer->Reverb[i * 2] += l * toReverb;
-                        layer->Reverb[i * 2 + 1] += r * toReverb;
-                    }
-                    if (toDelay > 0.0f)
-                    {
-                        layer->Delay[i * 2] += l * toDelay;
-                        layer->Delay[i * 2 + 1] += r * toDelay;
-                    }
-                }
-                std::vector<float>().swap(audio);
-            }
+    std::vector<float> TrackEnvelope(const MusicSong& song, const MusicTrack& track, size_t frames, float sampleRate)
+    {
+        if (track.Fade.empty() && (track.DuckBy.empty() || track.DuckDb <= 0.0f))
+            return {};
+        MusicTrack unity = track;
+        unity.GainDb = 0.0f;
+        return TrackGain(song, unity, frames, sampleRate, song.Loop);
+    }
 
-            // Each layer through its own reverb, delay and master effects: what a layer brings, and nothing else, is in its stem.
-            std::vector<float> mix(frames * 2, 0.0f);
-            for (Layer& layer : layers)
-            {
-                for (auto [buffer, type, parameters] : { std::make_tuple(&layer.Reverb, AudioEffectType::Reverb, &song.Reverb),
-                                                         std::make_tuple(&layer.Delay, AudioEffectType::Delay, &song.Delay) })
-                {
-                    if (buffer->empty())
-                        continue;
-                    if (!RunEffect(*buffer, type, *parameters, beatSeconds, rate, song.Loop, true, outError))
-                        return false;
-                    for (size_t i = 0; i < mix.size(); ++i)
-                        layer.Mix[i] += (*buffer)[i];
-                    std::vector<float>().swap(*buffer);
-                }
-                for (const MusicEffect& effect : song.Master)
-                    if (!RunEffect(layer.Mix, effect.Type, effect.Parameters, beatSeconds, rate, song.Loop, false, outError))
-                        return false;
-                for (size_t i = 0; i < mix.size(); ++i)
-                    mix[i] += layer.Mix[i];
-            }
+    float SoftLimitSample(float sample)
+    {
+        const float a = std::fabs(sample);
+        if (a <= 0.85f)
+            return sample;
+        const float limited = 0.85f + 0.135f * std::tanh((a - 0.85f) / 0.135f);
+        return sample < 0.0f ? -limited : limited;
+    }
 
-            const uint32_t rateInt = static_cast<uint32_t>(std::lround(rate));
-            if (finish && song.LoudnessLufs < 0.0f)
-            {
-                AudioMeasurement measured = MeasureAudio(mix, 2, rateInt);
-                float gainDb = measured.LoudnessLufs > -100.0f ? song.LoudnessLufs - measured.LoudnessLufs : 0.0f;
-                if (layers.size() > 1)
-                {
-                    // One gain for all of them, so the stems still add up to the song in any combination of volumes.
-                    float peak = measured.PeakDb;
-                    for (const Layer& layer : layers)
-                        peak = std::max(peak, MeasureAudio(layer.Mix, 2, rateInt).PeakDb);
-                    const float room = song.CeilingDb - peak;
-                    if (gainDb > room)
-                        out.Warnings.push_back("The layers' peaks leave the song " + std::to_string(gainDb - room).substr(0, 4) + " dB under its Loudness.");
-                    gainDb = std::min(gainDb, room);
-                    for (Layer& layer : layers)
-                        ApplyGainDb(layer.Mix, gainDb);
-                    ApplyGainDb(mix, gainDb);
-                }
-                else
-                {
-                    const std::vector<float> plain = mix;
-                    for (int pass = 0; pass < 3; ++pass) // (the limiter takes a little loudness with the peaks: once more with that added)
-                    {
-                        mix = plain;
-                        ApplyGainDb(mix, gainDb);
-                        out.LimitedDb = LimitPeaks(mix, 2, rateInt, song.CeilingDb, song.Loop);
-                        measured = MeasureAudio(mix, 2, rateInt);
-                        if (out.LimitedDb <= 0.0f || std::fabs(song.LoudnessLufs - measured.LoudnessLufs) < 0.05f)
-                            break;
-                        gainDb += song.LoudnessLufs - measured.LoudnessLufs;
-                    }
-                    if (out.LimitedDb > 6.0f)
-                        out.Warnings.push_back("The limiter takes up to " + std::to_string(out.LimitedDb).substr(0, 4) + " dB off: the Loudness is high for this song.");
-                }
-                out.LoudnessLufs = MeasureAudio(mix, 2, rateInt).LoudnessLufs;
-            }
-            if (layers.size() > 1)
-                for (Layer& layer : layers)
-                    out.Stems.push_back({ layer.Name, std::move(layer.Mix) });
-            out.Interleaved = std::move(mix);
+    bool RenderTrackEffects(const MusicSong& song, size_t index, float rate, size_t frames, std::vector<float>& audio, std::vector<std::string>& outWarnings,
+                            std::string& outError)
+    {
+        if (audio.empty() || frames == 0)
             return true;
+        const MusicTrack& track = song.Tracks[index];
+        if (song.Loop)
+            for (size_t i = frames * 2; i < audio.size(); ++i) // what rings on past the end is heard over the start
+                audio[i % (frames * 2)] += audio[i];
+        audio.resize(frames * 2, 0.0f);
+        for (const MusicEffect& effect : track.Effects)
+        {
+            if (effect.Bypass)
+                continue;
+            if (effect.Type == AudioEffectType::Count)
+            {
+                outWarnings.push_back(track.Name + ": an effect this version does not know is left out (it stays in the song).");
+                continue;
+            }
+            if (!RunEffect(audio, effect.Type, effect.Parameters, song.BeatsToSeconds(1.0), rate, song.Loop, false, outError))
+                return false;
         }
+        return true;
+    }
+
+    // The tracks' dry sound (unity gain, centre) -> the finished song and its stems.
+    bool MixTracks(const MusicSong& song, const MusicTrackSource& trackAudio, const MusicMixSettings& settings, MusicRenderResult& out, std::string& outError)
+    {
+        const float rate = settings.SampleRate;
+        const size_t frames = settings.Frames;
+        const bool finish = settings.Finish;
+        const double beatSeconds = song.BeatsToSeconds(1.0);
+        if (frames == 0)
+            return true;
+
+        struct Layer
+        {
+            std::string Name;
+            std::vector<float> Mix, Reverb, Delay;
+        };
+        std::vector<Layer> layers = { { "", std::vector<float>(frames * 2), {}, {} } }; // the base first
+        for (size_t t = 0; t < song.Tracks.size(); ++t)
+        {
+            const MusicTrack& track = song.Tracks[t];
+            const std::vector<float>* source = trackAudio(t);
+            if (!source || source->empty())
+                continue;
+            const std::vector<float>& audio = *source;
+
+            auto layer = std::find_if(layers.begin(), layers.end(), [&](const Layer& l) { return l.Name == track.Layer; });
+            if (layer == layers.end())
+                layer = layers.insert(layers.end(), { track.Layer, std::vector<float>(frames * 2), {}, {} });
+            const std::vector<float> gain = TrackGain(song, track, frames, rate, song.Loop);
+            const double angle = (std::clamp(track.Pan, -1.0f, 1.0f) + 1.0) * kPi / 4.0;
+            const float left = static_cast<float>(std::cos(angle) * std::sqrt(2.0)), right = static_cast<float>(std::sin(angle) * std::sqrt(2.0));
+            const float toReverb = AudioDSP::DbToGain(track.ReverbSendDb), toDelay = AudioDSP::DbToGain(track.DelaySendDb);
+            if (toReverb > 0.0f)
+                layer->Reverb.resize(frames * 2, 0.0f);
+            if (toDelay > 0.0f)
+                layer->Delay.resize(frames * 2, 0.0f);
+            const size_t heard = std::min(frames, audio.size() / 2);
+            for (size_t i = 0; i < heard; ++i)
+            {
+                const float l = audio[i * 2] * gain[i] * left, r = audio[i * 2 + 1] * gain[i] * right;
+                layer->Mix[i * 2] += l;
+                layer->Mix[i * 2 + 1] += r;
+                if (toReverb > 0.0f)
+                {
+                    layer->Reverb[i * 2] += l * toReverb;
+                    layer->Reverb[i * 2 + 1] += r * toReverb;
+                }
+                if (toDelay > 0.0f)
+                {
+                    layer->Delay[i * 2] += l * toDelay;
+                    layer->Delay[i * 2 + 1] += r * toDelay;
+                }
+            }
+        }
+
+        // Each layer through its own reverb, delay and master effects: what a layer brings, and nothing else, is in its stem.
+        std::vector<float> mix(frames * 2, 0.0f);
+        for (Layer& layer : layers)
+        {
+            for (auto [buffer, type, parameters] : { std::make_tuple(&layer.Reverb, AudioEffectType::Reverb, &song.Reverb),
+                                                     std::make_tuple(&layer.Delay, AudioEffectType::Delay, &song.Delay) })
+            {
+                if (buffer->empty())
+                    continue;
+                if (!RunEffect(*buffer, type, *parameters, beatSeconds, rate, song.Loop, true, outError))
+                    return false;
+                for (size_t i = 0; i < mix.size(); ++i)
+                    layer.Mix[i] += (*buffer)[i];
+                std::vector<float>().swap(*buffer);
+            }
+            for (const MusicEffect& effect : song.Master)
+                if (!effect.Bypass && effect.Type != AudioEffectType::Count && !RunEffect(layer.Mix, effect.Type, effect.Parameters, beatSeconds, rate, song.Loop, false, outError))
+                    return false;
+            for (size_t i = 0; i < mix.size(); ++i)
+                mix[i] += layer.Mix[i];
+        }
+
+        const uint32_t rateInt = static_cast<uint32_t>(std::lround(rate));
+        if (finish && song.LoudnessLufs < 0.0f)
+        {
+            AudioMeasurement measured = MeasureAudio(mix, 2, rateInt);
+            const float target = song.LoudnessLufs + song.VolumeDb;
+            float gainDb = settings.LoudnessGainDb ? *settings.LoudnessGainDb : measured.LoudnessLufs > -100.0f ? target - measured.LoudnessLufs : 0.0f;
+            if (layers.size() > 1)
+            {
+                // One gain for all of them, so the stems still add up to the song in any combination of volumes.
+                float peak = measured.PeakDb;
+                for (const Layer& layer : layers)
+                    peak = std::max(peak, MeasureAudio(layer.Mix, 2, rateInt).PeakDb);
+                const float room = song.CeilingDb - peak;
+                if (gainDb > room)
+                    out.Warnings.push_back("The layers' peaks leave the song " + std::to_string(gainDb - room).substr(0, 4) + " dB under its Loudness.");
+                gainDb = std::min(gainDb, room);
+                for (Layer& layer : layers)
+                    ApplyGainDb(layer.Mix, gainDb);
+                ApplyGainDb(mix, gainDb);
+            }
+            else
+            {
+                const std::vector<float> plain = mix;
+                for (int pass = 0; pass < 3; ++pass) // (the limiter takes a little loudness with the peaks: once more with that added)
+                {
+                    mix = plain;
+                    ApplyGainDb(mix, gainDb);
+                    out.LimitedDb = LimitPeaks(mix, 2, rateInt, song.CeilingDb, song.Loop);
+                    measured = MeasureAudio(mix, 2, rateInt);
+                    if (settings.LoudnessGainDb || out.LimitedDb <= 0.0f || std::fabs(target - measured.LoudnessLufs) < 0.05f)
+                        break;
+                    if (pass < 2) // (the gain that was used, for GainDb)
+                        gainDb += target - measured.LoudnessLufs;
+                }
+                if (out.LimitedDb > 6.0f)
+                    out.Warnings.push_back("The limiter takes up to " + std::to_string(out.LimitedDb).substr(0, 4) + " dB off: the Loudness is high for this song.");
+            }
+            out.LoudnessLufs = MeasureAudio(mix, 2, rateInt).LoudnessLufs;
+            out.GainDb = gainDb;
+        }
+        else if (finish)
+        {
+            if (song.VolumeDb != 0.0f)
+            {
+                const float volume = AudioDSP::DbToGain(song.VolumeDb);
+                for (float& sample : mix)
+                    sample *= volume;
+                for (Layer& layer : layers)
+                    for (float& sample : layer.Mix)
+                        sample *= volume;
+            }
+            out.GainDb = song.VolumeDb;
+            if (song.SoftLimit && layers.size() == 1)
+                for (float& sample : mix)
+                    sample = SoftLimitSample(sample);
+        }
+        if (layers.size() > 1)
+            for (Layer& layer : layers)
+                out.Stems.push_back({ layer.Name, std::move(layer.Mix) });
+        out.Interleaved = std::move(mix);
+        return true;
     }
 
     bool RenderSong(const MusicSong& writtenSong, const MusicRenderSettings& settings, MusicRenderResult& out, std::string& outError)
     {
         out = {};
-        MusicSong performed;
-        const bool performs = writtenSong.Swing > 0.0f || writtenSong.HumanizeMs > 0.0f || writtenSong.HumanizeVelocity > 0.0f;
-        if (performs)
-        {
-            performed = writtenSong;
-            Perform(performed);
-        }
-        const MusicSong& song = performs ? performed : writtenSong;
+        const MusicSong song = PerformSong(writtenSong);
         const bool mixes = !settings.UnityTrackMix && HasMix(song);
         if (song.Tempo <= 0.0 || settings.SampleRate < 8000.0f)
         {
@@ -1086,7 +1148,7 @@ namespace NoxAudio
         }
         const double rate = settings.SampleRate;
         std::vector<float> mix;
-        std::vector<std::vector<float>> separate(mixes ? song.Tracks.size() : 0); // each track on its own, for MixSong
+        std::vector<std::vector<float>> separate(mixes ? song.Tracks.size() : 0); // each track on its own, for MixTracks
         auto grow = [&](size_t frames)
         {
             if (mix.size() < frames * 2)
@@ -1216,14 +1278,24 @@ namespace NoxAudio
             int32_t Frequency = -1, Velocity = -1, NoteOn = -1, NoteOff = -1;
         };
         std::map<std::string, Instrument> instruments;
-        auto instrumentFor = [&](const std::string& name, bool allowBusSplit, Instrument*& outInstrument) -> bool
+        auto instrumentFor = [&](const std::string& name, size_t trackIndex, bool allowBusSplit, Instrument*& outInstrument) -> bool
         {
-            const std::string cacheKey = allowBusSplit ? name : ("raw|" + name);
+            // The track's own instrument has its dials and sample (a chip drum by key has none): then it is not shared with other tracks.
+            const MusicTrack& track = song.Tracks[trackIndex];
+            const bool own = name == track.Instrument && (!track.Dials.empty() || !track.Sample.empty());
+            const std::string cacheKey = (allowBusSplit ? name : ("raw|" + name)) + (own ? "|" + std::to_string(trackIndex) : std::string());
             auto found = instruments.find(cacheKey);
             if (found == instruments.end())
             {
                 NodeGraph graph;
-                if (!(settings.ResolveInstrument && settings.ResolveInstrument(name, graph)) && !MakeBuiltInInstrument(name, graph))
+                InstrumentSample sample;
+                if (own && name == kSampler && !track.Sample.empty())
+                {
+                    const std::filesystem::path file = std::filesystem::path(std::u8string(track.Sample.begin(), track.Sample.end()));
+                    if (!LoadInstrumentSample(file.is_absolute() ? file : song.Folder / file, sample, outError))
+                        return false;
+                }
+                if (!(settings.ResolveInstrument && settings.ResolveInstrument(name, graph)) && !BuildInstrument(name, own ? track.Dials : InstrumentDials{}, sample, graph))
                 {
                     outError = "Unknown instrument \"" + name + "\".";
                     return false;
@@ -1274,7 +1346,7 @@ namespace NoxAudio
                 continue;
             if (track.Mute && !settings.UnityTrackMix)
                 continue;
-            const bool unity = settings.UnityTrackMix || mixes; // (MixSong has the faders then)
+            const bool unity = settings.UnityTrackMix || mixes; // (MixTracks has the faders then)
             const float gain = unity ? 1.0f : AudioDSP::DbToGain(track.GainDb); // at or below -80 dB silent, as a fader
             const double angle = ((unity ? 0.0f : std::clamp(track.Pan, -1.0f, 1.0f)) + 1.0) * kPi / 4.0;
             const float left = gain * static_cast<float>(std::cos(angle) * std::sqrt(2.0));
@@ -1338,7 +1410,7 @@ namespace NoxAudio
             // Resolve melodic track's instrument up front so we know whether this track uses a shared post-FX bus.
             const bool allowBusSplit = !track.Drums && !plans.empty();
             Instrument* trackInstrument = nullptr;
-            if (allowBusSplit && !instrumentFor(track.Instrument, true, trackInstrument))
+            if (allowBusSplit && !instrumentFor(track.Instrument, t, true, trackInstrument))
                 return false;
             const bool hasBus = trackInstrument && trackInstrument->BusProgram != nullptr;
             std::vector<float> trackDry;
@@ -1485,7 +1557,7 @@ namespace NoxAudio
 
                 ++out.Voices;
                 Instrument* instrument = trackInstrument;
-                if (!instrument && !instrumentFor(plan.Instrument, false, instrument))
+                if (!instrument && !instrumentFor(plan.Instrument, t, false, instrument))
                     return false;
                 const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plan.Note * 7919u + 1u);
                 if (!instrument->VoiceInstance)
@@ -1563,7 +1635,23 @@ namespace NoxAudio
 
         if (mixes)
         {
-            if (!MixSong(song, separate, settings.SampleRate, settings.OnlyTrack < 0, out, outError))
+            size_t longest = 0;
+            for (const std::vector<float>& track : separate)
+                longest = std::max(longest, track.size() / 2);
+            MusicMixSettings mixing;
+            mixing.SampleRate = settings.SampleRate;
+            mixing.Frames = SongFrames(song, settings.SampleRate, longest);
+            mixing.Finish = settings.OnlyTrack < 0;
+            std::vector<float> audio; // (one track at a time: a long song's tracks are large)
+            bool effectsRan = true;
+            const MusicTrackSource source = [&](size_t t) -> const std::vector<float>*
+            {
+                audio = std::move(separate[t]);
+                if (effectsRan)
+                    effectsRan = RenderTrackEffects(song, t, settings.SampleRate, mixing.Frames, audio, out.Warnings, outError);
+                return effectsRan ? &audio : nullptr;
+            };
+            if (!MixTracks(song, source, mixing, out, outError) || !effectsRan)
                 return false;
             mix = std::move(out.Interleaved);
         }
@@ -1577,6 +1665,12 @@ namespace NoxAudio
 
         // Trim the silent end, keep a quarter second.
         size_t frames = mix.size() / 2;
+        if (settings.VoicesOnly)
+        {
+            out.Frames = static_cast<uint32_t>(frames);
+            out.Interleaved = std::move(mix);
+            return true;
+        }
         while (!song.Loop && frames > 0 && std::fabs(mix[frames * 2 - 2]) < 1.0e-5f && std::fabs(mix[frames * 2 - 1]) < 1.0e-5f)
             --frames;
         frames = std::min(mix.size() / 2, frames + static_cast<size_t>(rate * 0.25));

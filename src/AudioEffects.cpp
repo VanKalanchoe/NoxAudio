@@ -107,6 +107,8 @@ namespace NoxAudio
                 "The reverb of the place the listener is in, from the level's geometry (Steam Audio): baked in Acoustic Probe Volumes, or\n"
                 "traced in real time (Mixer > Acoustics > Listener Reverb). Put it on a bus that sounds are sent to, like a Reverb bus.",
                 { P("Wet", kSilenceDb, 12.0f, 0.0f, "dB"), P("Dry", kSilenceDb, 12.0f, kSilenceDb, "dB"), Toggle("HRTF", false) });
+            set(AudioEffectType::AutoPan, "Auto-Pan", "Moves the sound (its two sides together) left and right.",
+                { P("Rate", 0.01f, 10.0f, 1.2f, "Hz", true), P("Depth", 0.0f, 1.0f, 0.75f), P("Phase", 0.0f, 1.0f, 0.0f) });
             return infos;
         }
 
@@ -1329,6 +1331,44 @@ namespace NoxAudio
             float m_Held[2] = {};
             GainRamp m_Mix;
         };
+
+        class AutoPanEffect final : public AudioEffect
+        {
+            enum { Rate, Depth, Phase };
+
+        public:
+            explicit AutoPanEffect(float sampleRate) : AudioEffect(AudioEffectType::AutoPan, sampleRate) {}
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const double step = std::max(Value(Rate), 0.0f) / m_SampleRate;
+                float depth;
+                const float depthStep = m_Depth.BeginLinear(std::clamp(Value(Depth), 0.0f, 1.0f), depth, frames);
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    depth += depthStep;
+                    constexpr float kQuarter = 1.57079632679f;
+                    const float pan = depth * std::sin(4.0f * kQuarter * static_cast<float>(m_Position + Value(Phase)));
+                    const float mono = 0.5f * (left[n] + right[n]);
+                    const float angle = (pan + 1.0f) * 0.5f * kQuarter; // equal power
+                    left[n] = mono * std::cos(angle);
+                    right[n] = mono * std::sin(angle);
+                    m_Position += step;
+                    m_Position -= std::floor(m_Position);
+                }
+            }
+            void Restart() override
+            {
+                Reset();
+                m_Position = 0.0;
+                m_Depth = {};
+            }
+            void Reset() override {}
+
+        private:
+            double m_Position = 0.0;
+            GainRamp m_Depth;
+        };
     }
 
     AudioEffect::AudioEffect(AudioEffectType type, float sampleRate) : m_Type(type), m_SampleRate(sampleRate)
@@ -1389,6 +1429,7 @@ namespace NoxAudio
         case AudioEffectType::Phaser: effect = std::make_unique<PhaserEffect>(sampleRate); break;
         case AudioEffectType::Distortion: effect = std::make_unique<DistortionEffect>(sampleRate); break;
         case AudioEffectType::Bitcrusher: effect = std::make_unique<BitcrusherEffect>(sampleRate); break;
+        case AudioEffectType::AutoPan: effect = std::make_unique<AutoPanEffect>(sampleRate); break;
         default: return nullptr;
         }
         effect->Reset();

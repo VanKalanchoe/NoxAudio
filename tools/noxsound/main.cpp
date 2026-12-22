@@ -186,7 +186,7 @@ namespace
             MusicSong song;
             MusicRenderSettings settings;
             settings.SampleRate = static_cast<float>(arguments.Rate);
-            settings.MaxTailSeconds = 12.0f;
+            settings.MaxTailSeconds = kSongTailSeconds;
             MusicRenderResult result;
             if (!LoadSong(file, song, error) || !RenderSong(song, settings, result, error))
             {

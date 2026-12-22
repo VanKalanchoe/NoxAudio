@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +44,8 @@ namespace NoxAudio
     {
         AudioEffectType Type = AudioEffectType::EQ;
         std::vector<std::pair<std::string, float>> Parameters;
+        bool Bypass = false;   // kept, but not heard
+        std::string Unknown;   // Type is Count: an effect this version does not know, as its text in the song file (kept, not heard)
     };
     struct MusicFadePoint
     {
@@ -61,6 +64,8 @@ namespace NoxAudio
         int32_t Voices = kDefaultVoices;  // notes sounding at once, 1..kMaxVoices (Poly); ringing release tails count
         VoiceMode Mode = VoiceMode::Poly; // Mono / Legato: one voice (Voices is not used)
         std::vector<MusicNote> Notes;
+        std::vector<std::pair<std::string, float>> Dials; // the instrument's dials that are not at their defaults (InstrumentLibrary.h)
+        std::string Sample;     // the Sampler's audio file, relative to MusicSong::Folder (or absolute), as UTF-8
 
         // The mix. A song that uses none of it renders as before it existed, bit for bit.
         std::vector<MusicEffect> Effects;           // before the track's gain, in order
@@ -72,6 +77,7 @@ namespace NoxAudio
         float DuckBeats = 0.5f;
         std::vector<MusicFadePoint> Fade;           // the gain over the song, on top of GainDb: straight lines between the points
         std::string Layer;                          // the stem it is part of ("": the base), MusicRenderResult::Stems
+        std::vector<std::pair<std::string, std::string>> Unknown; // settings of its song file this version does not know: key, YAML
     };
 
     struct MusicSong
@@ -93,6 +99,12 @@ namespace NoxAudio
         std::vector<MusicEffect> Master;
         float LoudnessLufs = 0.0f;    // below 0: the finished song is brought to this loudness (BS.1770) ...
         float CeilingDb = -1.0f;      // ... with no sample over this (a limiter; a song with layers is only turned down: its stems still add up)
+        float VolumeDb = 0.0f;        // the master fader; with a LoudnessLufs it moves that
+        bool SoftLimit = false;       // peaks over -1.4 dBFS bent instead of clipped (not with LoudnessLufs or layers, which have the Ceiling)
+
+        std::filesystem::path Folder; // where relative Samples are (LoadSong: the song file's folder); not part of the song's text
+        std::vector<std::pair<std::string, std::string>> Studio;  // Nox Studio's own notes in the file (the export's format ...)
+        std::vector<std::pair<std::string, std::string>> Unknown; // settings of the file this version does not know: key, YAML
 
         double LengthBeats() const;
         double BeatsToSeconds(double beats) const { return beats * 60.0 / Tempo; }
@@ -128,6 +140,9 @@ namespace NoxAudio
     // "C4" for 60 (sharps: "C#4").
     std::string MusicKeyName(int32_t key);
 
+    // How long a voice may ring after its Note Off in a finished song (Nox Studio and noxsound: the same, so their songs are).
+    inline constexpr float kSongTailSeconds = 18.0f;
+
     struct MusicRenderSettings
     {
         float SampleRate = 48000.0f;
@@ -140,6 +155,8 @@ namespace NoxAudio
         // Ignore the tracks' Gain, Pan and Mute (unity gain, centre): for stems that a mixer gains and pans afterwards. The mix (sends,
         // effects, ducking, loudness, loop) is left out too: it is that mixer's.
         bool UnityTrackMix = false;
+        // With OnlyTrack and UnityTrackMix: nothing trimmed off the end, for RenderTrackEffects.
+        bool VoicesOnly = false;
     };
 
     struct MusicRenderResult
@@ -159,9 +176,35 @@ namespace NoxAudio
         std::vector<Stem> Stems;
         float LoudnessLufs = 0.0f;  // of the finished song (0 when nothing was measured: no LoudnessLufs in the song)
         float LimitedDb = 0.0f;     // the most the limiter took off
+        float GainDb = 0.0f;        // what the song was turned up by for its Loudness and Volume
     };
 
     bool RenderSong(const MusicSong& song, const MusicRenderSettings& settings, MusicRenderResult& outResult, std::string& outError);
+
+    // RenderSong in steps, for a program that keeps the tracks and mixes them again (Nox Studio); together they give what RenderSong
+    // gives. All of them take the song as PerformSong returns it, except RenderSong itself, which performs it.
+    //   1. RenderSong with OnlyTrack, UnityTrackMix and VoicesOnly: one track's voices
+    //   2. RenderTrackEffects: what rings on past a loop's end over its start, and the track's Effects
+    //   3. MixTracks: faders, fades, ducking, sends, layers, Master, Loudness
+    MusicSong PerformSong(const MusicSong& song); // swing and humanise put into the notes
+    // How long a looping song is in frames; for others `longest` (its longest track) and room for its reverbs to die away.
+    size_t SongFrames(const MusicSong& song, float sampleRate, size_t longest = 0);
+    bool RenderTrackEffects(const MusicSong& song, size_t track, float sampleRate, size_t frames, std::vector<float>& audio, std::vector<std::string>& outWarnings,
+                            std::string& outError);
+    struct MusicMixSettings
+    {
+        float SampleRate = 48000.0f;
+        size_t Frames = 0;                // SongFrames
+        bool Finish = true;               // Volume, Loudness and SoftLimit
+        std::optional<float> LoudnessGainDb; // use this gain and do not measure (a few tracks as loud as in the whole song)
+    };
+    // `trackAudio` gives a track's sound after step 2 (it may be shorter than the song); nullptr: the track is not heard.
+    using MusicTrackSource = std::function<const std::vector<float>*(size_t track)>;
+    bool MixTracks(const MusicSong& song, const MusicTrackSource& trackAudio, const MusicMixSettings& settings, MusicRenderResult& outResult, std::string& outError);
+    // The track's Fade and ducking as a gain per frame; empty when it has none.
+    std::vector<float> TrackEnvelope(const MusicSong& song, const MusicTrack& track, size_t frames, float sampleRate);
+    // MusicSong::SoftLimit on one sample.
+    float SoftLimitSample(float sample);
 
     // Standard MIDI file (.mid) -> song: one track per MIDI channel that plays notes, channel 10 as drums. Times keep their
     // real position (tempo changes included): the song's tempo is the file's first tempo and every note is placed in beats of it.

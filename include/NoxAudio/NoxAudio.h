@@ -21,6 +21,7 @@
 #include "NoxAudio/NodeGraphAsset.h"
 #include "NoxAudio/GraphEvalContext.h"
 #include "NoxAudio/AudioGraph.h"
+#include "NoxAudio/InstrumentLibrary.h"
 #include "NoxAudio/Music.h"
 #include "NoxAudio/AudioAnalysis.h"
 #include "NoxAudio/AudioFile.h"

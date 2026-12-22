@@ -13,6 +13,8 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -396,6 +398,7 @@ namespace
 #include "PolyphonyTests.inl"
 #include "GameAudioTests.inl"
 #include "TrackEffectTests.inl"
+#include "SongEditTests.inl"
 }
 
 int main()
@@ -418,6 +421,7 @@ int main()
     TestVoicesOffline();
     TestMusicPlayer();
     TestTrackEffects();
+    TestSongEdits();
 
     if (g_Failures == 0)
     {
