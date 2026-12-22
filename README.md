@@ -46,13 +46,13 @@ Pass `--msvc` to `scripts\setup_build.bat` to use the MSVC toolset instead of Cl
 ```bat
 build\Release\noxsound.exe build Game\Audio
 build\Release\noxsound.exe build Game\Audio --only Night
-build\Release\noxsound.exe preset Laser 7
+build\Release\noxsound.exe preset Laser --seed 7
 build\Release\noxsound.exe list
 ```
 
 `build` renders each sound of an `.nsfx` bank to `<name>.wav` and each `.nsong` to `<name>.flac` (its layers to `<name>.<layer>.flac`) beside
 it, or into `--out <folder>`, and prints length, loudness, peak, DC and loop seam. `check` measures files, `mutate` varies a sound, `midi`
-writes a song as MIDI. The formats are described at the top of `SongFile.h` and `SoundEffect.h`.
+turns a MIDI file into a song to edit. The formats are described at the top of `SongFile.h` and `SoundEffect.h`.
 
 ## CMake Integration
 
