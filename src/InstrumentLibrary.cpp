@@ -2028,10 +2028,18 @@ namespace NoxAudio
                     const std::string& input = type->Inputs[pin].Name;
                     if (type->Inputs[pin].Type != "Float" || IsWired(graph, node.Id, static_cast<int>(pin)))
                         continue;
-                    const auto unison = node.Properties.find("Unison"); // (one oscillator has nothing to be out of tune with)
-                    if (node.TypeName == "Synth Voice" && (input == "Detune" || input == "Spread") &&
-                        (unison == node.Properties.end() || (std::holds_alternative<int32_t>(unison->second) && std::get<int32_t>(unison->second) <= 1)))
-                        continue;
+                    if (node.TypeName == "Synth Voice")
+                    {
+                        // Dials that do nothing here: one oscillator has nothing to be out of tune with, only a square has a pulse width.
+                        auto option = [&](const char* name, int32_t usual)
+                        {
+                            const auto found = node.Properties.find(name);
+                            return found != node.Properties.end() && std::holds_alternative<int32_t>(found->second) ? std::get<int32_t>(found->second) : usual;
+                        };
+                        if (((input == "Detune" || input == "Spread") && option("Unison", 1) <= 1) ||
+                            ((input == "Pulse Width" || input == "Pulse Motion") && option("Waveform", 0) != 1))
+                            continue;
+                    }
                     // (two parts have a dial of the same name: the later one's says whose it is)
                     const bool taken = std::any_of(info.Dials.begin(), info.Dials.end(), [&](const InstrumentDial& other) { return other.Short == input; });
                     const std::string shown = taken ? node.TypeName + " " + input : input;
