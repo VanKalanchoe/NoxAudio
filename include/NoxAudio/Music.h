@@ -14,8 +14,11 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "NoxAudio/AudioDSP.h"
+#include "NoxAudio/AudioEffects.h"
 #include "NoxAudio/NodeGraph.h"
 #include "NoxAudio/Voices.h"
 
@@ -35,6 +38,18 @@ namespace NoxAudio
         float Velocity = 0.8f; // 0..1
     };
 
+    // One of the mixer's effects in a song, with the parameters that are not at their defaults (by their names in GetAudioEffectInfo).
+    struct MusicEffect
+    {
+        AudioEffectType Type = AudioEffectType::EQ;
+        std::vector<std::pair<std::string, float>> Parameters;
+    };
+    struct MusicFadePoint
+    {
+        double Beat = 0.0;
+        float Db = 0.0f;
+    };
+
     struct MusicTrack
     {
         std::string Name;
@@ -46,6 +61,17 @@ namespace NoxAudio
         int32_t Voices = kDefaultVoices;  // notes sounding at once, 1..kMaxVoices (Poly); ringing release tails count
         VoiceMode Mode = VoiceMode::Poly; // Mono / Legato: one voice (Voices is not used)
         std::vector<MusicNote> Notes;
+
+        // The mix. A song that uses none of it renders as before it existed, bit for bit.
+        std::vector<MusicEffect> Effects;           // before the track's gain, in order
+        float ReverbSendDb = AudioDSP::kSilenceDb;  // how much of the track (after its gain) goes to the song's Reverb ...
+        float DelaySendDb = AudioDSP::kSilenceDb;   // ... and to its Delay
+        std::string DuckBy;                         // another track's name: every note of it (or only of DuckKey) turns this one down ...
+        int32_t DuckKey = -1;
+        float DuckDb = 6.0f;                        // ... by this much, and it comes back over DuckBeats: the pump of a side chain
+        float DuckBeats = 0.5f;
+        std::vector<MusicFadePoint> Fade;           // the gain over the song, on top of GainDb: straight lines between the points
+        std::string Layer;                          // the stem it is part of ("": the base), MusicRenderResult::Stems
     };
 
     struct MusicSong
@@ -54,11 +80,30 @@ namespace NoxAudio
         double Tempo = 120.0; // beats per minute
         std::vector<MusicTrack> Tracks;
 
+        double BeatsPerBar = 4.0;
+        float Swing = 0.0f;           // 0 straight .. 1 triplets: how late every second SwingGrid (0.5: eighths) comes
+        double SwingGrid = 0.5;
+        float HumanizeMs = 0.0f;      // each note up to this early or late, up to HumanizeVelocity (0.1: 10 %) louder or softer,
+        float HumanizeVelocity = 0.0f; // the same way every time (HumanizeSeed)
+        uint32_t HumanizeSeed = 1;
+        bool Loop = false;            // rendered to be repeated: exactly LoopBeats long, what rings on at the end wrapped into the start
+        double LoopBeats = 0.0;       // 0: the notes' end, up to a whole bar
+        std::vector<std::pair<std::string, float>> Reverb; // parameters of the effect the ReverbSends go to (its Wet and Dry are not used)
+        std::vector<std::pair<std::string, float>> Delay;  // the same; "Beats" sets the time of both sides in beats
+        std::vector<MusicEffect> Master;
+        float LoudnessLufs = 0.0f;    // below 0: the finished song is brought to this loudness (BS.1770) ...
+        float CeilingDb = -1.0f;      // ... with no sample over this (a limiter; a song with layers is only turned down: its stems still add up)
+
         double LengthBeats() const;
         double BeatsToSeconds(double beats) const { return beats * 60.0 / Tempo; }
     };
 
-    // Built-in instruments, as audio graphs that follow the instrument parameters above:
+    // Built-in instruments, as audio graphs that follow the instrument parameters above. One voice node each (SynthNodes.cpp):
+    //   Struck Voice: Piano, Felt Piano, Marimba, Vibraphone, Glockenspiel, Music Box, Kalimba, Tubular Bells, Steel Drum;
+    //   Plucked String: Nylon Guitar, Steel Guitar, Harp, Pizzicato, Banjo, Electric Bass;
+    //   Synth Voice: Synth Bass, Square Bass, Sub Bass, Synth Lead, Soft Lead, Synth Pluck, Square Pluck, Strings, Warm Pad, Dark Pad,
+    //   Synth Brass; FM Voice: Electric Piano, Organ, FM Bass, FM Bell; Drum Voice: Studio Kit, Electronic Kit, Hand Drums.
+    // Built of smaller nodes:
     //   "Flute" (STK's physical model, the Flute node), "Square Lead", "Pulse 25", "Triangle Bass" (Oscillator -> ADSR Envelope),
     //   "Soft Pad" (detuned saws -> Ladder Filter opening with the envelope -> Chorus -> Reverb), "Glass Bell" (four sine partials
     //   at a free bar's modes -> Reverb),
@@ -68,6 +113,9 @@ namespace NoxAudio
 
     // The built-in drum played for a General MIDI drum key (35 - 81); empty for keys it has no drum for.
     std::string ChipDrumForKey(int32_t key);
+    // "Studio Kit", "Electronic Kit", "Hand Drums": an instrument that plays a drum per key itself (a Drum Voice node by key). On a
+    // Drums track any other Instrument means the chip drums.
+    bool IsDrumKit(const std::string& instrument);
 
     // A Note Clip node's Note List: notes as text, "<start beat> <length in beats> <key> [velocity]" separated by ';' or new
     // lines; the key is a MIDI number (60) or a name (C4, F#3, Bb2: C4 = 60, sharps # and flats b), velocity 0..1 (0.8 when left
@@ -89,7 +137,8 @@ namespace NoxAudio
         // Render one track only (its index; -1: every track). Its voices get the same random seeds as in the whole song, so the
         // tracks rendered one by one add up to the whole song exactly (a studio's stems).
         int32_t OnlyTrack = -1;
-        // Ignore the tracks' Gain, Pan and Mute (unity gain, centre): for stems that a mixer gains and pans afterwards.
+        // Ignore the tracks' Gain, Pan and Mute (unity gain, centre): for stems that a mixer gains and pans afterwards. The mix (sends,
+        // effects, ducking, loudness, loop) is left out too: it is that mixer's.
         bool UnityTrackMix = false;
     };
 
@@ -101,6 +150,15 @@ namespace NoxAudio
         uint32_t StolenVoices = 0;  // voices that gave way to a note over a track's Voices (faded out early)
         float Peak = 0.0f; // the loudest sample before clipping (1.0 = full scale)
         std::vector<std::string> Warnings;
+        // A song with layers: each of them alone, as long as the whole song; together they are Interleaved (to float rounding).
+        struct Stem
+        {
+            std::string Name; // MusicTrack::Layer
+            std::vector<float> Interleaved;
+        };
+        std::vector<Stem> Stems;
+        float LoudnessLufs = 0.0f;  // of the finished song (0 when nothing was measured: no LoudnessLufs in the song)
+        float LimitedDb = 0.0f;     // the most the limiter took off
     };
 
     bool RenderSong(const MusicSong& song, const MusicRenderSettings& settings, MusicRenderResult& outResult, std::string& outError);
