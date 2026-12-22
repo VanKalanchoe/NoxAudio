@@ -266,6 +266,32 @@ void TestSongEdits()
         CHECK(SameBits(mixed.Interleaved, all.Interleaved) && mixed.Stems.size() == 2 && all.Stems.size() == 2);
     }
 
+    // The same bits on one thread and on many, also when notes take each other's voices, in Legato and with drums.
+    {
+        MusicSong busy;
+        busy.Tempo = 150.0;
+        for (const char* name : { "Organ", "Classical Guitar", "Studio Kit", "Synth Lead" })
+        {
+            MusicTrack track;
+            track.Name = track.Instrument = name;
+            track.Drums = IsDrumKit(name);
+            track.Voices = 3;
+            track.Mode = std::string(name) == "Synth Lead" ? VoiceMode::Legato : VoiceMode::Poly;
+            for (int n = 0; n < 60; ++n)
+                track.Notes.push_back({ n * 0.125, 0.1 + (n % 7) * 0.2, track.Drums ? 35 + n % 14 : 45 + (n * 7) % 24, 0.4f + 0.01f * n });
+            busy.Tracks.push_back(std::move(track));
+        }
+        MusicRenderSettings alone, many;
+        alone.Threads = 1;
+        many.Threads = 13;
+        MusicRenderResult a, b;
+        CHECK(RenderSong(busy, alone, a, error) && RenderSong(busy, many, b, error));
+        CHECK(!a.Interleaved.empty() && a.StolenVoices > 20 && a.StolenVoices == b.StolenVoices && a.Voices == b.Voices && SameBits(a.Interleaved, b.Interleaved));
+        std::atomic<bool> cancel{ true };
+        many.Cancel = &cancel;
+        CHECK(!RenderSong(busy, many, b, error) && error == "Cancelled.");
+    }
+
     // 7. Bypass is as if the effect were not there; Auto-Pan goes from side to side.
     {
         MusicSong plain;

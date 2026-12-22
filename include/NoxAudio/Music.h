@@ -10,6 +10,7 @@
 // over as the Instrument node does (ChooseVoiceToSteal), the old note fading out over kStealFadeSeconds.
 // RenderSong does this offline (no audio device), so a song renders the same on every machine.
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -48,6 +49,7 @@ namespace NoxAudio
         std::vector<std::pair<std::string, float>> Parameters;
         bool Bypass = false;   // kept, but not heard
         std::string Unknown;   // Type is Count: an effect this version does not know, as its text in the song file (kept, not heard)
+        bool Cut = false;      // the line from its Out is deleted: the track is not heard (MusicTrack::Heard)
 
         bool operator==(const MusicEffect&) const = default;
     };
@@ -85,6 +87,17 @@ namespace NoxAudio
         std::string Layer;                          // the stem it is part of ("": the base), MusicRenderResult::Stems
         std::vector<std::pair<std::string, std::string>> Unknown; // settings of its song file this version does not know: key, YAML
 
+        // Deleted lines of the song's graph: On Play -> Note Clip, Note Clip -> instrument, instrument -> the first effect or the mixer
+        // (each effect has its own, MusicEffect::Cut). A track with any of them deleted is silent, as with Mute, until it is connected again.
+        bool PlayCut = false, NotesCut = false, OutCut = false;
+        bool Heard() const
+        {
+            bool heard = !Mute && !PlayCut && !NotesCut && !OutCut;
+            for (const MusicEffect& effect : Effects)
+                heard = heard && !effect.Cut;
+            return heard;
+        }
+
         bool operator==(const MusicTrack&) const = default;
     };
 
@@ -108,6 +121,7 @@ namespace NoxAudio
         float LoudnessLufs = 0.0f;    // below 0: the finished song is brought to this loudness (BS.1770) ...
         float CeilingDb = -1.0f;      // ... with no sample over this (a limiter; a song with layers is only turned down: its stems still add up)
         float VolumeDb = 0.0f;        // the master fader; with a LoudnessLufs it moves that
+        bool LeftCut = false, RightCut = false; // the lines from the mixer to the output's left / right are deleted: that side is silent
         bool SoftLimit = false;       // peaks over -1.4 dBFS bent instead of clipped (not with LoudnessLufs or layers, which have the Ceiling)
 
         std::filesystem::path Folder; // where relative Samples are (LoadSong: the song file's folder); not part of the song's text
@@ -167,10 +181,18 @@ namespace NoxAudio
         bool UnityTrackMix = false;
         // With OnlyTrack and UnityTrackMix: nothing trimmed off the end, for RenderTrackEffects.
         bool VoicesOnly = false;
+        // Only what sounds from FromFrame to ToFrame (0: to the end), for hearing a change at the playhead at once: notes that ended more
+        // than MaxTailSeconds before it are left out. With OnlyTrack, UnityTrackMix and VoicesOnly; the result begins at its FirstFrame.
+        uint64_t FromFrame = 0, ToFrame = 0;
+        // A track's notes are rendered on this many threads (0: as many as the processor has). The sound is the same with any number.
+        uint32_t Threads = 0;
+        // Set to true by another thread: RenderSong stops soon and returns false.
+        const std::atomic<bool>* Cancel = nullptr;
     };
 
     struct MusicRenderResult
     {
+        uint64_t FirstFrame = 0; // where in the song it begins (MusicRenderSettings::FromFrame)
         std::vector<float> Interleaved; // stereo, Left Right Left Right ...
         uint32_t Frames = 0;
         uint32_t Voices = 0;        // voices played (one per note; Legato: one per phrase)

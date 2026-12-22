@@ -13,15 +13,19 @@
 #include "MixInternal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <fstream>
+#include <future>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -918,7 +922,7 @@ namespace NoxAudio
                 const ptrdiff_t dip = static_cast<ptrdiff_t>(0.006f * rate); // (down just ahead of the note, so its attack is clear)
                 const ptrdiff_t back = std::max<ptrdiff_t>(static_cast<ptrdiff_t>(track.DuckBeats * framesPerBeat), 1);
                 for (const MusicTrack& other : song.Tracks)
-                    if (other.Name == track.DuckBy && !other.Mute)
+                    if (other.Name == track.DuckBy && other.Heard())
                         for (const MusicNote& note : other.Notes)
                         {
                             if (track.DuckKey >= 0 && note.Key != track.DuckKey)
@@ -1278,7 +1282,6 @@ namespace NoxAudio
         {
             std::shared_ptr<AudioGraphProgram> Program;
             std::shared_ptr<AudioGraphProgram> BusProgram;
-            std::unique_ptr<AudioGraphInstance> VoiceInstance;
             int32_t Frequency = -1, Velocity = -1, NoteOn = -1, NoteOff = -1;
         };
         std::map<std::string, Instrument> instruments;
@@ -1341,6 +1344,12 @@ namespace NoxAudio
             return true;
         };
 
+        // The notes are rendered by several threads, a batch at a time; each thread keeps an instance per instrument.
+        const uint32_t threads = settings.Threads ? settings.Threads : std::clamp(std::thread::hardware_concurrency(), 1u, 32u);
+        std::vector<std::map<const Instrument*, std::unique_ptr<AudioGraphInstance>>> instances(threads);
+        const auto cancelled = [&]() { return settings.Cancel && settings.Cancel->load(std::memory_order_relaxed); };
+        const uint64_t toFrame = settings.ToFrame ? settings.ToFrame : std::numeric_limits<uint64_t>::max();
+
         uint32_t skipped = 0;
         const uint64_t stealFade = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(kStealFadeSeconds * rate)));
         for (size_t t = 0; t < song.Tracks.size(); ++t)
@@ -1348,7 +1357,7 @@ namespace NoxAudio
             const MusicTrack& track = song.Tracks[t];
             if (settings.OnlyTrack >= 0 && t != static_cast<size_t>(settings.OnlyTrack))
                 continue;
-            if (track.Mute && !settings.UnityTrackMix)
+            if (!track.Heard() && !settings.UnityTrackMix)
                 continue;
             const bool unity = settings.UnityTrackMix || mixes; // (MixTracks has the faders then)
             const float gain = unity ? 1.0f : AudioDSP::DbToGain(track.GainDb); // at or below -80 dB silent, as a fader
@@ -1396,6 +1405,11 @@ namespace NoxAudio
                 }
             }
 
+            const auto leftOut = [&](const Plan& plan)
+            {
+                return plan.Start >= toFrame || plan.Off + static_cast<uint64_t>(settings.MaxTailSeconds * rate) <= settings.FromFrame;
+            };
+
             // Each voice is rendered into its own buffer (whole blocks from its start), so a later note can still fade it out
             // when it takes the voice over; buffers are summed into the mix in note order once nothing can change them, which keeps
             // the sum the same, sample for sample, as summing every note in turn.
@@ -1424,6 +1438,18 @@ namespace NoxAudio
                     trackDry.resize(frames * 2, 0.0f);
             };
 
+            // A stretch of the song (FromFrame) begins at its first note.
+            uint64_t origin = 0;
+            if (settings.FromFrame)
+            {
+                origin = settings.FromFrame;
+                for (const Plan& plan : plans)
+                    if (!leftOut(plan))
+                        origin = std::min(origin, plan.Start);
+                origin = origin / kAudioGraphBlockFrames * kAudioGraphBlockFrames;
+                out.FirstFrame = origin;
+            }
+
             size_t nextCommit = 0;
             auto commitReady = [&]()
             {
@@ -1432,10 +1458,16 @@ namespace NoxAudio
                     const Plan& plan = plans[commitOrder[nextCommit]];
                     Rendered& voice = rendered[commitOrder[nextCommit]];
                     const size_t frames = voice.Samples.size() / 2;
+                    if (leftOut(plan))
+                    {
+                        ++nextCommit;
+                        continue;
+                    }
+                    const size_t begin = static_cast<size_t>(plan.Start - origin);
                     if (hasBus)
                     {
-                        growDry(plan.Start + frames);
-                        float* target = trackDry.data() + plan.Start * 2;
+                        growDry(begin + frames);
+                        float* target = trackDry.data() + begin * 2;
                         for (size_t i = 0; i < frames; ++i)
                         {
                             target[i * 2] += voice.Samples[i * 2];
@@ -1444,8 +1476,8 @@ namespace NoxAudio
                     }
                     else
                     {
-                        grow(plan.Start + frames);
-                        float* target = mix.data() + plan.Start * 2;
+                        grow(begin + frames);
+                        float* target = mix.data() + begin * 2;
                         for (size_t i = 0; i < frames; ++i)
                         {
                             target[i * 2] += voice.Samples[i * 2] * left;
@@ -1480,6 +1512,8 @@ namespace NoxAudio
                         voice.FireParameter(instrument.NoteOff, static_cast<uint32_t>(off - at));
                         offSent = true;
                     }
+                    if (at >= toFrame || cancelled())
+                        break;
                     const bool alive = voice.Process();
                     // Stopped at MaxTailSeconds while still sounding: fade the last block out instead of cutting (no click).
                     const bool forcedStop = at + kAudioGraphBlockFrames >= last;
@@ -1507,9 +1541,57 @@ namespace NoxAudio
                 buffer.End = start + buffer.Samples.size() / 2;
             };
 
+            std::vector<Instrument*> planInstruments(plans.size(), trackInstrument);
+            const size_t batch = static_cast<size_t>(threads) * 4;
             for (size_t p = 0; p < plans.size(); ++p)
             {
+                if (p % batch == 0) // the next notes, each into its own buffer (what giving way to a later note changes comes after, below)
+                {
+                    const size_t end = std::min(plans.size(), p + batch);
+                    size_t work = 0;
+                    for (size_t i = p; i < end; ++i)
+                    {
+                        if (leftOut(plans[i]))
+                            continue;
+                        ++work;
+                        if (!planInstruments[i] && !instrumentFor(plans[i].Instrument, t, false, planInstruments[i]))
+                            return false;
+                    }
+                    std::atomic<size_t> next{ p };
+                    const auto renderNext = [&](uint32_t thread)
+                    {
+                        for (size_t i = next++; i < end && !cancelled(); i = next++)
+                        {
+                            if (leftOut(plans[i]))
+                                continue;
+                            const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plans[i].Note * 7919u + 1u);
+                            std::unique_ptr<AudioGraphInstance>& voice = instances[thread][planInstruments[i]];
+                            if (!voice)
+                                voice = std::make_unique<AudioGraphInstance>(planInstruments[i]->Program, settings.SampleRate, seed, nullptr);
+                            else
+                                voice->Restart(seed);
+                            renderVoiceInto(plans[i], *planInstruments[i], *voice, rendered[i]);
+                        }
+                    };
+                    std::vector<std::future<void>> others;
+                    for (uint32_t thread = 1; thread < std::min<size_t>(threads, work); ++thread)
+                        others.push_back(std::async(std::launch::async, renderNext, thread));
+                    renderNext(0);
+                    for (std::future<void>& other : others)
+                        other.get();
+                    if (cancelled())
+                    {
+                        outError = "Cancelled.";
+                        return false;
+                    }
+                }
                 const Plan& plan = plans[p];
+                if (leftOut(plan))
+                {
+                    rendered[p].Final = true;
+                    commitReady();
+                    continue;
+                }
                 // Voices that ended before this note are done.
                 for (size_t i = 0; i < active.size();)
                 {
@@ -1560,15 +1642,6 @@ namespace NoxAudio
                 }
 
                 ++out.Voices;
-                Instrument* instrument = trackInstrument;
-                if (!instrument && !instrumentFor(plan.Instrument, t, false, instrument))
-                    return false;
-                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plan.Note * 7919u + 1u);
-                if (!instrument->VoiceInstance)
-                    instrument->VoiceInstance = std::make_unique<AudioGraphInstance>(instrument->Program, settings.SampleRate, seed, nullptr);
-                else
-                    instrument->VoiceInstance->Restart(seed);
-                renderVoiceInto(plan, *instrument, *instrument->VoiceInstance, rendered[p]);
                 active.push_back(p);
                 commitReady();
             }
@@ -1587,7 +1660,7 @@ namespace NoxAudio
                 float inL[kAudioGraphBlockFrames];
                 float inR[kAudioGraphBlockFrames];
                 uint32_t quietBlocks = 0;
-                for (uint64_t at = 0; at < totalMax; at += kAudioGraphBlockFrames)
+                for (uint64_t at = 0; at < std::min(totalMax, toFrame - origin) && !cancelled(); at += kAudioGraphBlockFrames)
                 {
                     for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
                     {
@@ -1666,6 +1739,17 @@ namespace NoxAudio
                 outError = "The song's sound is not a number: one of its instruments or effects runs away. Render its tracks one by one to find it.";
                 return false;
             }
+
+        if (!settings.UnityTrackMix)
+            for (size_t side = 0; side < 2; ++side)
+                if (side == 0 ? song.LeftCut : song.RightCut)
+                {
+                    for (size_t i = side; i < mix.size(); i += 2)
+                        mix[i] = 0.0f;
+                    for (MusicRenderResult::Stem& stem : out.Stems)
+                        for (size_t i = side; i < stem.Interleaved.size(); i += 2)
+                            stem.Interleaved[i] = 0.0f;
+                }
 
         // Trim the silent end, keep a quarter second.
         size_t frames = mix.size() / 2;

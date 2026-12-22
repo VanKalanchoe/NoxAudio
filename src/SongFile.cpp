@@ -358,7 +358,22 @@ namespace NoxAudio
             return pattern;
         }
 
-        std::vector<std::pair<std::string, float>> ParseParameters(const YAML::Node& map, AudioEffectType type, const std::string& where, bool* bypass = nullptr)
+        // "Cut: [Play, Out]": the lines of the song's graph that are deleted.
+        void ReadCut(const YAML::Node& list, const std::vector<std::pair<std::string, bool*>>& lines, const std::string& where)
+        {
+            if (!list.IsSequence())
+                Fail(where, "a list of lines is expected, as [" + lines.front().first + "]");
+            for (const YAML::Node& entry : list)
+            {
+                const std::string name = Get<std::string>(entry, where);
+                const auto line = std::find_if(lines.begin(), lines.end(), [&](const auto& l) { return l.first == name; });
+                if (line == lines.end())
+                    Fail(where, "there is no line '" + name + "'");
+                *line->second = true;
+            }
+        }
+
+        std::vector<std::pair<std::string, float>> ParseParameters(const YAML::Node& map, AudioEffectType type, const std::string& where, bool* bypass = nullptr, bool* cut = nullptr)
         {
             std::vector<std::pair<std::string, float>> out;
             if (!map || map.IsNull())
@@ -376,6 +391,11 @@ namespace NoxAudio
                 if (bypass && name == "Bypass")
                 {
                     *bypass = Get<bool>(entry.second, where + " > Bypass");
+                    continue;
+                }
+                if (cut && name == "Cut")
+                {
+                    *cut = Get<bool>(entry.second, where + " > Cut");
                     continue;
                 }
                 const int32_t index = FindAudioEffectParameter(type, name);
@@ -415,7 +435,7 @@ namespace NoxAudio
                 {
                     try
                     {
-                        effect.Parameters = ParseParameters(item.begin()->second, effect.Type, where + " > " + name, &effect.Bypass);
+                        effect.Parameters = ParseParameters(item.begin()->second, effect.Type, where + " > " + name, &effect.Bypass, &effect.Cut);
                     }
                     catch (const SongError&)
                     {
@@ -506,7 +526,7 @@ namespace NoxAudio
             try { root = YAML::Load(text); }
             catch (const YAML::Exception& e) { Fail("", std::string("not valid YAML: ") + e.what()); }
             CheckKeys(root, { "Song", "Tempo", "Meter", "Swing", "SwingGrid", "Humanize", "Loop", "Length", "Loudness", "Ceiling", "Reverb", "Delay", "Master",
-                              "Chords", "Patterns", "Tracks", "Volume", "SoftLimit", "Studio" }, "", keepUnknown ? &song.Unknown : nullptr);
+                              "Chords", "Patterns", "Tracks", "Volume", "SoftLimit", "Cut", "Studio" }, "", keepUnknown ? &song.Unknown : nullptr);
             Read(root, "Song", song.Name, "");
             Read(root, "Tempo", song.Tempo, "");
             Read(root, "Meter", song.BeatsPerBar, "");
@@ -518,6 +538,8 @@ namespace NoxAudio
             Read(root, "Ceiling", song.CeilingDb, "");
             Read(root, "Volume", song.VolumeDb, "");
             Read(root, "SoftLimit", song.SoftLimit, "");
+            if (const YAML::Node cut = root["Cut"])
+                ReadCut(cut, { { "Left", &song.LeftCut }, { "Right", &song.RightCut } }, "Cut");
             if (song.SoftLimit && song.LoudnessLufs < 0.0f)
                 Fail("SoftLimit", "a song with a Loudness has its Ceiling");
             if (const YAML::Node studio = root["Studio"])
@@ -593,7 +615,7 @@ namespace NoxAudio
                 if (!track.Name.empty())
                     where = "Tracks > " + track.Name;
                 CheckKeys(node, { "Name", "Instrument", "Volume", "Pan", "Layer", "Reverb", "Delay", "Duck", "Fade", "Effects", "Play", "Notes", "Transpose", "Gate",
-                                  "Velocity", "Voices", "Mode", "Mute", "Drums", "Dials", "Sample" }, where, keepUnknown ? &track.Unknown : nullptr);
+                                  "Velocity", "Voices", "Mode", "Mute", "Cut", "Drums", "Dials", "Sample" }, where, keepUnknown ? &track.Unknown : nullptr);
                 Read(node, "Instrument", track.Instrument, where);
                 Read(node, "Volume", track.GainDb, where);
                 Read(node, "Pan", track.Pan, where);
@@ -602,6 +624,8 @@ namespace NoxAudio
                 Read(node, "Delay", track.DelaySendDb, where);
                 Read(node, "Voices", track.Voices, where);
                 Read(node, "Mute", track.Mute, where);
+                if (const YAML::Node cut = node["Cut"])
+                    ReadCut(cut, { { "Play", &track.PlayCut }, { "Notes", &track.NotesCut }, { "Out", &track.OutCut } }, where + " > Cut");
                 track.Drums = track.Instrument == "Chip Drums" || IsDrumKit(track.Instrument);
                 Read(node, "Drums", track.Drums, where);
                 Read(node, "Sample", track.Sample, where);
@@ -722,7 +746,7 @@ namespace NoxAudio
             }
             return "0";
         }
-        void Emit(YAML::Emitter& out, const std::vector<std::pair<std::string, float>>& parameters, AudioEffectType type, bool bypass = false)
+        void Emit(YAML::Emitter& out, const std::vector<std::pair<std::string, float>>& parameters, AudioEffectType type, bool bypass = false, bool cut = false)
         {
             out << YAML::Flow << YAML::BeginMap;
             for (const auto& [name, value] : parameters)
@@ -737,7 +761,19 @@ namespace NoxAudio
             }
             if (bypass)
                 out << YAML::Key << "Bypass" << YAML::Value << true;
+            if (cut)
+                out << YAML::Key << "Cut" << YAML::Value << true;
             out << YAML::EndMap << YAML::Block;
+        }
+        void EmitCut(YAML::Emitter& out, const std::vector<std::pair<std::string, bool>>& lines)
+        {
+            if (std::none_of(lines.begin(), lines.end(), [](const auto& line) { return line.second; }))
+                return;
+            out << YAML::Key << "Cut" << YAML::Value << YAML::Flow << YAML::BeginSeq;
+            for (const auto& [name, cut] : lines)
+                if (cut)
+                    out << name;
+            out << YAML::EndSeq << YAML::Block;
         }
         void Emit(YAML::Emitter& out, const std::vector<MusicEffect>& effects)
         {
@@ -750,7 +786,7 @@ namespace NoxAudio
                     continue;
                 }
                 out << YAML::BeginMap << YAML::Key << std::string(AudioEffectTypeToString(effect.Type)) << YAML::Value;
-                Emit(out, effect.Parameters, effect.Type, effect.Bypass);
+                Emit(out, effect.Parameters, effect.Type, effect.Bypass, effect.Cut);
                 out << YAML::EndMap;
             }
             out << YAML::EndSeq;
@@ -846,6 +882,16 @@ namespace NoxAudio
                 text("Volume", FloatText(song.VolumeDb));
             if (song.SoftLimit)
                 add("SoftLimit", [&](YAML::Emitter& out) { out << true; });
+            if (song.LeftCut || song.RightCut)
+                add("Cut", [&](YAML::Emitter& out)
+                {
+                    out << YAML::Flow << YAML::BeginSeq;
+                    if (song.LeftCut)
+                        out << "Left";
+                    if (song.RightCut)
+                        out << "Right";
+                    out << YAML::EndSeq;
+                });
             if (!song.Reverb.empty())
                 add("Reverb", [&](YAML::Emitter& out) { Emit(out, song.Reverb, AudioEffectType::Reverb); });
             if (!song.Delay.empty())
@@ -904,6 +950,7 @@ namespace NoxAudio
             number("Delay", track.DelaySendDb, standard.DelaySendDb);
             if (track.Mute)
                 out << YAML::Key << "Mute" << YAML::Value << true;
+            EmitCut(out, { { "Play", track.PlayCut }, { "Notes", track.NotesCut }, { "Out", track.OutCut } });
             if (track.Drums != (track.Instrument == kChipDrumKit || IsDrumKit(track.Instrument)))
                 out << YAML::Key << "Drums" << YAML::Value << track.Drums;
             if (track.Voices != standard.Voices)
