@@ -37,6 +37,8 @@ namespace NoxAudio
         double Length = 1.0;  // beats
         int32_t Key = 60;     // MIDI key: 60 = C4 (261.63 Hz), 69 = A4 (440 Hz)
         float Velocity = 0.8f; // 0..1
+
+        bool operator==(const MusicNote&) const = default;
     };
 
     // One of the mixer's effects in a song, with the parameters that are not at their defaults (by their names in GetAudioEffectInfo).
@@ -46,11 +48,15 @@ namespace NoxAudio
         std::vector<std::pair<std::string, float>> Parameters;
         bool Bypass = false;   // kept, but not heard
         std::string Unknown;   // Type is Count: an effect this version does not know, as its text in the song file (kept, not heard)
+
+        bool operator==(const MusicEffect&) const = default;
     };
     struct MusicFadePoint
     {
         double Beat = 0.0;
         float Db = 0.0f;
+
+        bool operator==(const MusicFadePoint&) const = default;
     };
 
     struct MusicTrack
@@ -78,6 +84,8 @@ namespace NoxAudio
         std::vector<MusicFadePoint> Fade;           // the gain over the song, on top of GainDb: straight lines between the points
         std::string Layer;                          // the stem it is part of ("": the base), MusicRenderResult::Stems
         std::vector<std::pair<std::string, std::string>> Unknown; // settings of its song file this version does not know: key, YAML
+
+        bool operator==(const MusicTrack&) const = default;
     };
 
     struct MusicSong
@@ -105,6 +113,8 @@ namespace NoxAudio
         std::filesystem::path Folder; // where relative Samples are (LoadSong: the song file's folder); not part of the song's text
         std::vector<std::pair<std::string, std::string>> Studio;  // Nox Studio's own notes in the file (the export's format ...)
         std::vector<std::pair<std::string, std::string>> Unknown; // settings of the file this version does not know: key, YAML
+
+        bool operator==(const MusicSong&) const = default;
 
         double LengthBeats() const;
         double BeatsToSeconds(double beats) const { return beats * 60.0 / Tempo; }
