@@ -68,11 +68,12 @@ namespace NoxAudio
     std::string_view AudioLoadTypeToString(AudioLoadType type);
     AudioLoadType AudioLoadTypeFromString(std::string_view name);
 
-    // Who owns a voice: the playing game or the editor.
+    // Who owns a voice: the playing game (its sounds, and apart from them its music, which goes on from scene to scene) or the editor.
     enum class AudioVoiceGroup : uint8_t
     {
         Game = 0,
         Editor,
+        Music,
         Count
     };
 

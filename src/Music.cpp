@@ -37,6 +37,76 @@ namespace NoxAudio
     {
         constexpr double kPi = 3.14159265358979323846;
 
+        // The instruments that are one voice node each (SynthNodes.cpp) with its settings. Their Level makes a note at velocity 0.8
+        // about as loud on every one of them (measured by the tests).
+        struct VoiceInstrument
+        {
+            const char* Name;
+            const char* Node;
+            std::vector<std::pair<const char*, NodeGraphValue>> Properties;
+        };
+        const std::vector<VoiceInstrument>& VoiceInstruments()
+        {
+            constexpr int32_t kSaw = 0, kSquare = 1, kTriangle = 2, kSine = 3; // Synth Voice's Waveform
+            static const std::vector<VoiceInstrument> instruments = {
+                { "Piano", "Struck Voice", { { "Model", int32_t(0) }, { "Brightness", 0.5f }, { "Damping", 0.35f } } },
+                { "Felt Piano", "Struck Voice", { { "Model", int32_t(0) }, { "Brightness", 0.1f }, { "Damping", 0.5f }, { "Decay Scale", 0.7f } } },
+                { "Electric Piano", "FM Voice", { { "Ratio", 1.0f }, { "Index", 1.1f }, { "Index Decay", 1.6f }, { "Index Sustain", 0.25f }, { "Ratio 2", 14.0f },
+                    { "Index 2", 0.35f }, { "Level 2", 0.16f }, { "Decay 2", 0.35f }, { "Decay", 6.0f }, { "Release", 0.35f }, { "Tremolo Depth", 0.22f } } },
+                { "Marimba", "Struck Voice", { { "Model", int32_t(1) }, { "Damping", 10.0f } } },
+                { "Vibraphone", "Struck Voice", { { "Model", int32_t(2) }, { "Damping", 0.8f } } },
+                { "Glockenspiel", "Struck Voice", { { "Model", int32_t(3) }, { "Damping", 10.0f } } },
+                { "Music Box", "Struck Voice", { { "Model", int32_t(4) }, { "Damping", 10.0f } } },
+                { "Kalimba", "Struck Voice", { { "Model", int32_t(5) }, { "Damping", 10.0f } } },
+                { "Tubular Bells", "Struck Voice", { { "Model", int32_t(6) }, { "Damping", 10.0f } } },
+                { "Steel Drum", "Struck Voice", { { "Model", int32_t(7) }, { "Damping", 0.6f } } },
+                { "Nylon Guitar", "Plucked String", { { "Brightness", 0.3f }, { "Decay", 3.2f }, { "Pick Position", 0.24f }, { "Body", 0.7f } } },
+                { "Steel Guitar", "Plucked String", { { "Brightness", 0.7f }, { "Decay", 5.0f }, { "Pick Position", 0.13f }, { "Body", 0.45f } } },
+                { "Harp", "Plucked String", { { "Brightness", 0.45f }, { "Decay", 5.0f }, { "Pick Position", 0.42f }, { "Body", 0.35f }, { "Damping", 2.5f } } },
+                { "Pizzicato", "Plucked String", { { "Brightness", 0.2f }, { "Decay", 0.75f }, { "Pick Position", 0.2f }, { "Body", 0.9f }, { "Damping", 0.3f } } },
+                { "Banjo", "Plucked String", { { "Brightness", 0.85f }, { "Decay", 1.3f }, { "Pick Position", 0.08f }, { "Body", 0.15f } } },
+                { "Electric Bass", "Plucked String", { { "Brightness", 0.32f }, { "Decay", 5.0f }, { "Pick Position", 0.16f }, { "Body", 0.25f }, { "Damping", 0.12f } } },
+                { "Synth Bass", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(2) }, { "Detune", 6.0f }, { "Spread", 0.15f }, { "Sub", 0.55f }, { "Drive", 0.35f },
+                    { "Cutoff", 180.0f }, { "Resonance", 0.3f }, { "Filter Envelope", 2.6f }, { "Filter Decay", 0.45f }, { "Filter Sustain", 0.15f }, { "Decay", 1.5f },
+                    { "Sustain", 0.75f }, { "Release", 0.12f } } },
+                { "Square Bass", "Synth Voice", { { "Waveform", kSquare }, { "Sub", 0.4f }, { "Cutoff", 320.0f }, { "Resonance", 0.2f }, { "Filter Envelope", 1.8f },
+                    { "Filter Decay", 0.3f }, { "Filter Sustain", 0.2f }, { "Decay", 0.8f }, { "Sustain", 0.6f }, { "Release", 0.1f } } },
+                { "Sub Bass", "Synth Voice", { { "Waveform", kSine }, { "Drive", 0.25f }, { "Cutoff", 900.0f }, { "Filter Envelope", 0.0f }, { "Resonance", 0.0f },
+                    { "Attack", 0.008f }, { "Sustain", 0.9f }, { "Release", 0.15f } } },
+                { "Synth Lead", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(3) }, { "Detune", 9.0f }, { "Spread", 0.5f }, { "Cutoff", 1500.0f }, { "Resonance", 0.25f },
+                    { "Filter Envelope", 1.6f }, { "Filter Decay", 0.6f }, { "Filter Sustain", 0.5f }, { "Attack", 0.008f }, { "Sustain", 0.85f }, { "Release", 0.25f },
+                    { "Vibrato Depth", 18.0f }, { "Vibrato Delay", 0.25f }, { "Glide", 0.05f } } },
+                { "Soft Lead", "Synth Voice", { { "Waveform", kTriangle }, { "Unison", int32_t(2) }, { "Detune", 5.0f }, { "Spread", 0.3f }, { "Noise", 0.015f }, { "Cutoff", 2400.0f },
+                    { "Filter Envelope", 0.6f }, { "Attack", 0.03f }, { "Sustain", 0.85f }, { "Release", 0.3f }, { "Vibrato Depth", 14.0f }, { "Vibrato Delay", 0.35f }, { "Glide", 0.06f } } },
+                { "Synth Pluck", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(3) }, { "Detune", 8.0f }, { "Spread", 0.6f }, { "Cutoff", 350.0f }, { "Resonance", 0.25f },
+                    { "Filter Envelope", 3.4f }, { "Filter Decay", 0.35f }, { "Filter Sustain", 0.0f }, { "Decay", 0.9f }, { "Sustain", 0.0f }, { "Release", 0.35f } } },
+                { "Square Pluck", "Synth Voice", { { "Waveform", kSquare }, { "Pulse Width", 0.35f }, { "Cutoff", 700.0f }, { "Filter Envelope", 2.4f }, { "Filter Decay", 0.25f },
+                    { "Filter Sustain", 0.0f }, { "Decay", 0.7f }, { "Sustain", 0.0f }, { "Release", 0.25f } } },
+                { "Strings", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(7) }, { "Detune", 14.0f }, { "Spread", 0.9f }, { "Cutoff", 1900.0f }, { "Resonance", 0.05f },
+                    { "Filter Envelope", 0.8f }, { "Filter Attack", 0.4f }, { "Filter Sustain", 0.8f }, { "Attack", 0.35f }, { "Sustain", 0.9f }, { "Release", 1.4f },
+                    { "Vibrato Depth", 7.0f }, { "Vibrato Rate", 4.6f } } },
+                { "Warm Pad", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(5) }, { "Detune", 11.0f }, { "Spread", 1.0f }, { "Sub", 0.25f }, { "Cutoff", 520.0f },
+                    { "Resonance", 0.1f }, { "Filter Envelope", 1.3f }, { "Filter Attack", 1.2f }, { "Filter Decay", 4.0f }, { "Filter Sustain", 0.6f }, { "Attack", 0.9f },
+                    { "Sustain", 0.9f }, { "Release", 2.6f } } },
+                { "Dark Pad", "Synth Voice", { { "Waveform", kSquare }, { "Unison", int32_t(5) }, { "Detune", 17.0f }, { "Spread", 1.0f }, { "Pulse Motion", 0.7f }, { "Sub", 0.4f },
+                    { "Noise", 0.03f }, { "Cutoff", 260.0f }, { "Resonance", 0.3f }, { "Filter Envelope", 1.1f }, { "Filter Attack", 2.5f }, { "Filter Decay", 5.0f },
+                    { "Filter Sustain", 0.4f }, { "Attack", 1.4f }, { "Sustain", 0.9f }, { "Release", 3.0f } } },
+                { "Synth Brass", "Synth Voice", { { "Waveform", kSaw }, { "Unison", int32_t(4) }, { "Detune", 9.0f }, { "Spread", 0.5f }, { "Cutoff", 420.0f }, { "Resonance", 0.12f },
+                    { "Filter Envelope", 2.7f }, { "Filter Attack", 0.07f }, { "Filter Decay", 1.2f }, { "Filter Sustain", 0.5f }, { "Attack", 0.03f }, { "Sustain", 0.85f },
+                    { "Release", 0.3f } } },
+                { "Organ", "FM Voice", { { "Ratio", 2.0f }, { "Index", 0.9f }, { "Index Sustain", 1.0f }, { "Carrier 2", 3.0f }, { "Ratio 2", 1.0f }, { "Index 2", 0.4f },
+                    { "Level 2", 0.35f }, { "Decay 2", 60.0f }, { "Attack", 0.02f }, { "Sustain", 1.0f }, { "Release", 0.12f }, { "Tremolo Rate", 5.6f }, { "Tremolo Depth", 0.06f } } },
+                { "FM Bass", "FM Voice", { { "Ratio", 1.0f }, { "Index", 2.4f }, { "Index Decay", 0.45f }, { "Index Sustain", 0.12f }, { "Carrier 2", 0.5f }, { "Ratio 2", 1.0f },
+                    { "Index 2", 0.3f }, { "Level 2", 0.5f }, { "Decay 2", 1.6f }, { "Decay", 2.5f }, { "Sustain", 0.3f }, { "Release", 0.12f } } },
+                { "FM Bell", "FM Voice", { { "Ratio", 3.5f }, { "Index", 1.7f }, { "Index Decay", 2.2f }, { "Index Sustain", 0.0f }, { "Carrier 2", 2.0f }, { "Ratio 2", 1.41f },
+                    { "Index 2", 1.2f }, { "Level 2", 0.4f }, { "Decay 2", 1.6f }, { "Decay", 5.0f }, { "Release", 3.0f } } },
+                { "Studio Kit", "Drum Voice", { { "Kit", int32_t(0) } } },
+                { "Electronic Kit", "Drum Voice", { { "Kit", int32_t(1) } } },
+                { "Hand Drums", "Drum Voice", { { "Kit", int32_t(2) } } },
+            };
+            return instruments;
+        }
+
         // ---- Building instrument graphs ---------------------------------------------------------------------------------------
 
         struct GraphBuilder
@@ -525,9 +595,15 @@ namespace NoxAudio
 
     std::vector<std::string> BuiltInInstrumentNames()
     {
-        return { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Soft Pad", "Glass Bell", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat",
+        std::vector<std::string> names = { "Flute", "Square Lead", "Pulse 25", "Triangle Bass", "Soft Pad", "Glass Bell", "Chip Kick", "Chip Snare", "Chip Hat", "Chip Open Hat",
                  "Chip Tom", "Chip Cymbal" };
+        // (an Instrument node saves its choice as an index: new instruments go at the end)
+        for (const VoiceInstrument& instrument : VoiceInstruments())
+            names.push_back(instrument.Name);
+        return names;
     }
+
+    bool IsDrumKit(const std::string& instrument) { return instrument == "Studio Kit" || instrument == "Electronic Kit" || instrument == "Hand Drums"; }
 
     bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph)
     {
@@ -618,7 +694,27 @@ namespace NoxAudio
             ChipDrum(b, highPass, noteOn, velocity, decay, name == "Chip Cymbal" ? 0.22f : 0.3f);
         }
         else
-            return false;
+        {
+            const std::vector<VoiceInstrument>& instruments = VoiceInstruments();
+            const auto found = std::find_if(instruments.begin(), instruments.end(), [&](const VoiceInstrument& instrument) { return instrument.Name == name; });
+            if (found == instruments.end())
+                return false;
+            // The voice node with the four instrument parameters on its first four pins.
+            const uint32_t frequency = b.Parameter(kInstrumentFrequency, false, 440.0f);
+            const uint32_t velocity = b.Parameter(kInstrumentVelocity, false, 0.8f);
+            const uint32_t noteOn = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t noteOff = b.Parameter(kInstrumentNoteOff, true);
+            const uint32_t voice = b.Node(found->Node);
+            for (const auto& [property, value] : found->Properties)
+                b.Graph.Nodes.back().Properties[property] = value;
+            b.Link(frequency, 0, voice, 0);
+            b.Link(noteOn, 0, voice, 1);
+            b.Link(noteOff, 0, voice, 2);
+            b.Link(velocity, 0, voice, 3);
+            b.Link(voice, 0, b.Graph.OutputNode, 0);
+            b.Link(voice, 1, b.Graph.OutputNode, 1);
+            b.Link(voice, 2, b.Graph.OutputNode, 2);
+        }
         outGraph = std::move(b.Graph);
         return true;
     }
@@ -730,7 +826,7 @@ namespace NoxAudio
                 for (size_t n : order)
                 {
                     const MusicNote& note = track.Notes[n];
-                    const std::string name = track.Drums ? ChipDrumForKey(note.Key) : track.Instrument;
+                    const std::string name = track.Drums && !IsDrumKit(track.Instrument) ? ChipDrumForKey(note.Key) : track.Instrument;
                     if (name.empty())
                     {
                         ++skipped;

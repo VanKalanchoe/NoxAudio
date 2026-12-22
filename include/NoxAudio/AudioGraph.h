@@ -309,6 +309,7 @@ namespace NoxAudio
 
     void RegisterAudioGraphNodeTypes();
     void RegisterMusicNodeTypes(); // Note Clip, Instrument (MusicNodes.cpp; RegisterAudioGraphNodeTypes calls it)
+    void RegisterSynthNodeTypes(); // Synth Voice, FM Voice, Plucked String, Struck Voice, Drum Voice (SynthNodes.cpp; RegisterMusicNodeTypes calls it)
     NodeGraph CreateEmptyAudioGraph();
 }
 

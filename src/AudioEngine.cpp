@@ -59,12 +59,20 @@ namespace NoxAudio
         public:
             bool Push(const T& item)
             {
-                const size_t head = m_Head.load(std::memory_order_relaxed);
-                if (head - m_Tail.load(std::memory_order_acquire) >= N)
+                if (m_Written - m_Tail.load(std::memory_order_acquire) >= N)
                     return false;
-                m_Items[head & (N - 1)] = item;
-                m_Head.store(head + 1, std::memory_order_release);
+                m_Items[m_Written & (N - 1)] = item;
+                ++m_Written;
+                if (m_Holds == 0)
+                    m_Head.store(m_Written, std::memory_order_release);
                 return true;
+            }
+            // Producer: what is pushed between Hold and Release becomes visible to the consumer at once, all of it or nothing.
+            void Hold() { ++m_Holds; }
+            void Release()
+            {
+                if (m_Holds > 0 && --m_Holds == 0)
+                    m_Head.store(m_Written, std::memory_order_release);
             }
 
             bool Pop(T& item)
@@ -79,6 +87,8 @@ namespace NoxAudio
 
         private:
             std::array<T, N> m_Items{};
+            size_t m_Written = 0; // (producer only: pushed, not all of it published while held)
+            uint32_t m_Holds = 0;
             alignas(64) std::atomic<size_t> m_Head{ 0 };
             alignas(64) std::atomic<size_t> m_Tail{ 0 };
         };
@@ -106,6 +116,7 @@ namespace NoxAudio
         {
             Start,
             Stop,
+            Level,
             Update,
             SetLoop,
             PauseVoice,
@@ -168,8 +179,12 @@ namespace NoxAudio
             // VoiceReflections: the pool slot (Parameter, -1: none) and its effect parameters; ListenerBasis: right, up, ahead.
             IPLReflectionEffectParams Reflection{};
             float Basis[9] = {};
-            // Start (fade in), Stop / StopGroup (fade out), BusGain (gain)
+            // Start (fade in), Stop / StopGroup (fade out), BusGain (gain), Level (the volume it goes to)
             float Value = 0.0f;
+            float Level = 1.0f;       // Start: the voice's volume
+            float Seconds = 0.0f;     // Level: how long it takes; Start: the delay before its first frame
+            bool EqualPower = false;  // Start: its fades' curve (AudioFadeCurve)
+            bool KeepTime = false;    // Start: a starved stream skips ahead instead of falling behind
             bool Flag = false; // Loop, paused
             // Start: a voice whose occlusion is traced waits silent (its playhead held) until an Update says it was (Simulated):
             // its first blocks are never heard through a wall.
@@ -226,8 +241,13 @@ namespace NoxAudio
             float Rate = 1.0f;
             float GainL = 0.0f, GainR = 0.0f;
             float TargetL = 0.0f, TargetR = 0.0f;
-            float Fade = 1.0f;
+            float Fade = 1.0f;     // the start / stop fade's position, 0..1; what it does to the sound: FadeGain
             float FadeStep = 0.0f; // per output frame
+            bool EqualPower = false;
+            // The volume the game set, ramped here: a fade goes on evenly while the game thread hitches (a level loads).
+            float Level = 1.0f, LevelTarget = 1.0f, LevelStep = 0.0f;
+            uint64_t DelayFrames = 0; // still to wait before its first frame (paused time does not count)
+            bool KeepTime = false;
             std::vector<float> Staging; // streamed voices: decoded frames from StagingStart
             int64_t StagingStart = 0;
             uint32_t StagingCount = 0;
@@ -247,6 +267,9 @@ namespace NoxAudio
             glm::vec3 Velocity{ 0.0f };
             bool HasPrevious = false;
             AudioVoiceEnvironment Environment;
+            // Desc.Volume is what the volume is going to (a FadeTo's end); until LevelEnd it is on its way there from LevelFrom.
+            float LevelFrom = 1.0f;
+            double LevelStart = 0.0, LevelEnd = 0.0;
             IPLSource Source = nullptr; // Steam Audio's simulation of it (3D voices with occlusion or air absorption)
             int32_t ReflectionSlot = -1; // its reflection pool slot (the nearest voices get one)
             int32_t PathingSlot = -1;    // its pathing pool slot (the nearest with Pathing on get one)
@@ -316,7 +339,8 @@ namespace NoxAudio
         struct State
         {
             ma_device Device{};
-            bool DeviceOpen = false;
+            bool DeviceOpen = false; // there is somewhere to play to: a device, or Offline
+            bool Offline = false;    // InitOffline: no device and no threads, RenderOffline mixes
             uint32_t SampleRate = 48000;
             uint32_t PeriodFrames = 0;
             uint32_t DeviceBufferFrames = 0; // all its periods
@@ -414,6 +438,7 @@ namespace NoxAudio
             bool ListenerHasPrevious = false;
             glm::vec3 ListenerVelocity{ 0.0f };
             double LastVoiceLimitWarning = -1e9;
+            uint64_t StolenVoices = 0;
             uint32_t MaxRealVoices = 64;
             std::unordered_map<uint64_t, double> LastSoundStart; // per sound asset: concurrency's Retrigger Time
 
@@ -431,6 +456,8 @@ namespace NoxAudio
             std::atomic<float> MixMax{ 0.0f };
             std::array<std::atomic<float>, AudioEngine::MaxBuses * 5> BusMeters{}; // per bus: peak L / R, RMS L / R, gain reduction
             std::array<std::atomic<float>, AudioEngine::MaxVoices * 2> VoicePeak{};
+            std::array<std::atomic<int64_t>, AudioEngine::MaxVoices> VoiceFrame{}; // the playheads, in their clips' frames
+            std::atomic<uint64_t> MixedFrames{ 0 };
             std::array<std::atomic<float>, 2> ReflectionsMeter{}; // the reflections' output alone: peak, RMS
             std::atomic<bool> MixerReady{ false };
         };
@@ -540,6 +567,12 @@ namespace NoxAudio
                 voice.Rate = command.Rate;
                 voice.GainL = voice.TargetL = command.GainL;
                 voice.GainR = voice.TargetR = command.GainR;
+                voice.EqualPower = command.EqualPower;
+                voice.Level = voice.LevelTarget = command.Level;
+                voice.LevelStep = 0.0f;
+                voice.DelayFrames = static_cast<uint64_t>(std::max(command.Seconds, 0.0f) * static_cast<double>(state.SampleRate) + 0.5);
+                voice.KeepTime = command.KeepTime;
+                state.VoiceFrame[command.Slot].store(voice.Frame, std::memory_order_relaxed);
                 voice.Fade = command.Value > 0.0f ? 0.0f : 1.0f;
                 voice.FadeStep = command.Value > 0.0f ? 1.0f / (command.Value * static_cast<float>(state.SampleRate)) : 0.0f;
                 voice.StagingStart = 0;
@@ -554,6 +587,15 @@ namespace NoxAudio
                     voice.Stopping = true;
                     voice.FadeStep = -std::max(voice.Fade, 1e-3f) / (std::max(command.Value, kMinStopFade) * static_cast<float>(state.SampleRate));
                 }
+                break;
+            }
+            case CommandType::Level:
+            {
+                MixVoice& voice = state.MixVoices[command.Slot];
+                voice.LevelTarget = command.Value;
+                // (at least a block: a volume set at once does not click)
+                const float frames = std::max(command.Seconds * static_cast<float>(state.SampleRate), static_cast<float>(kBlock));
+                voice.LevelStep = (voice.LevelTarget - voice.Level) / frames;
                 break;
             }
             case CommandType::Update:
@@ -736,6 +778,16 @@ namespace NoxAudio
                 voice.StagingCount = remaining;
                 voice.StagingStart += drop;
             }
+            // A playhead beyond what was decoded in time (KeepTime): those frames are thrown away as they come in.
+            while (voice.StagingCount == 0 && voice.StagingStart < voice.Frame)
+            {
+                ma_uint32 frames = static_cast<ma_uint32>(std::min<int64_t>(voice.Frame - voice.StagingStart, 1 << 16));
+                void* skipped = nullptr;
+                if (ma_pcm_rb_acquire_read(&voice.Stream->Ring, &frames, &skipped) != MA_SUCCESS || frames == 0)
+                    break;
+                ma_pcm_rb_commit_read(&voice.Stream->Ring, frames);
+                voice.StagingStart += frames;
+            }
             while (voice.StagingCount < kStagingFrames)
             {
                 ma_uint32 frames = kStagingFrames - voice.StagingCount;
@@ -748,8 +800,35 @@ namespace NoxAudio
             }
         }
 
-        // Mixes one voice into its bus for this block. False when it has ended.
-        bool MixVoiceBlock(State& state, MixVoice& voice, float* out)
+        // Equal power: two sounds fading against each other over the same time keep the loudness (sin^2 + cos^2 = 1).
+        float FadeGain(const MixVoice& voice)
+        {
+            return voice.EqualPower ? std::sin(voice.Fade * 0.5f * AudioDSP::kPi) : voice.Fade;
+        }
+
+        void StepLevel(MixVoice& voice)
+        {
+            if (voice.LevelStep == 0.0f)
+                return;
+            voice.Level += voice.LevelStep;
+            if ((voice.LevelStep > 0.0f) == (voice.Level >= voice.LevelTarget))
+            {
+                voice.Level = voice.LevelTarget;
+                voice.LevelStep = 0.0f;
+            }
+        }
+
+        // The streamed playhead moves on over frames that were not decoded in time.
+        void SkipFrames(MixVoice& voice, float rate, uint32_t frames)
+        {
+            voice.Fraction += static_cast<double>(rate) * frames;
+            const double whole = std::floor(voice.Fraction);
+            voice.Frame += static_cast<int64_t>(whole);
+            voice.Fraction -= whole;
+        }
+
+        // Mixes one voice into its bus for this block, from frame `first` of it on. False when it has ended.
+        bool MixVoiceBlock(State& state, MixVoice& voice, float* out, uint32_t first)
         {
             const uint32_t channels = voice.Channels;
             bool streamEnded = false;
@@ -769,7 +848,8 @@ namespace NoxAudio
             const float stepL = (voice.TargetL - voice.GainL) / static_cast<float>(kBlock);
             const float stepR = (voice.TargetR - voice.GainR) / static_cast<float>(kBlock);
 
-            for (uint32_t i = 0; i < kBlock; ++i)
+            float fade = FadeGain(voice);
+            for (uint32_t i = first; i < kBlock; ++i)
             {
                 // The two frames either side of the playhead (linear interpolation, as Unreal's mixer source does).
                 int64_t index0 = 0;
@@ -782,7 +862,10 @@ namespace NoxAudio
                     {
                         if (streamEnded)
                             return false;
-                        state.Starvations.fetch_add(1, std::memory_order_relaxed); // not decoded yet: silence, playhead held
+                        // Not decoded yet: silence, the playhead held (KeepTime: it moves on, in step with what plays beside it).
+                        state.Starvations.fetch_add(1, std::memory_order_relaxed);
+                        if (voice.KeepTime)
+                            SkipFrames(voice, rate, kBlock - i);
                         break;
                     }
                     index0 = local;
@@ -792,6 +875,8 @@ namespace NoxAudio
                         if (!streamEnded)
                         {
                             state.Starvations.fetch_add(1, std::memory_order_relaxed);
+                            if (voice.KeepTime)
+                                SkipFrames(voice, rate, kBlock - i);
                             break;
                         }
                         haveNext = false;
@@ -830,9 +915,9 @@ namespace NoxAudio
                     left = right = s0 + (s1 - s0) * t;
                 }
 
-                const float fade = voice.Fade;
-                out[i * 2] += left * voice.GainL * fade;
-                out[i * 2 + 1] += right * voice.GainR * fade;
+                out[i * 2] += left * voice.GainL * fade * voice.Level;
+                out[i * 2 + 1] += right * voice.GainR * fade * voice.Level;
+                StepLevel(voice);
                 voice.GainL += stepL;
                 voice.GainR += stepR;
 
@@ -846,6 +931,7 @@ namespace NoxAudio
                     }
                     else if (voice.Fade <= 0.0f)
                         return false; // stopped: faded out
+                    fade = FadeGain(voice);
                 }
 
                 voice.Fraction += rate;
@@ -879,6 +965,7 @@ namespace NoxAudio
             const float stepR = (voice.TargetR - voice.GainR) / static_cast<float>(kBlock);
             float peakL = 0.0f, peakR = 0.0f;
             bool faded = false;
+            float fade = FadeGain(voice);
             for (uint32_t i = 0; i < kBlock; ++i)
             {
                 float l = left[i], r = right[i];
@@ -886,8 +973,9 @@ namespace NoxAudio
                     l = r = 0.5f * (l + r);
                 peakL = std::max(peakL, std::fabs(left[i]));
                 peakR = std::max(peakR, std::fabs(right[i]));
-                out[i * 2] += l * voice.GainL * voice.Fade;
-                out[i * 2 + 1] += r * voice.GainR * voice.Fade;
+                out[i * 2] += l * voice.GainL * fade * voice.Level;
+                out[i * 2 + 1] += r * voice.GainR * fade * voice.Level;
+                StepLevel(voice);
                 voice.GainL += stepL;
                 voice.GainR += stepR;
                 if (voice.FadeStep != 0.0f && !faded)
@@ -903,6 +991,7 @@ namespace NoxAudio
                         voice.Fade = 0.0f;
                         faded = true; // stopped: the rest of the block silent
                     }
+                    fade = FadeGain(voice);
                 }
             }
             voice.GainL = voice.TargetL;
@@ -1193,18 +1282,30 @@ namespace NoxAudio
                 if (!voice.Active)
                     continue;
                 const bool playsWhilePaused = voice.Bus < layout.Buses.size() && layout.Buses[voice.Bus].PlaysWhilePaused;
-                if (voice.Paused || (state.GroupPaused[voice.Group] && !playsWhilePaused))
+                const bool paused = voice.Paused || (state.GroupPaused[voice.Group] && !playsWhilePaused);
+                if (!voice.Stopping && (paused || voice.Waiting))
                     continue;
-                if (voice.Waiting && !voice.Stopping)
-                    continue;
+                // A delayed voice starts at its frame inside a block (an audio graph: at the block's start).
+                uint32_t first = 0;
+                if (voice.DelayFrames > 0 && !voice.Stopping)
+                {
+                    if (voice.DelayFrames >= kBlock)
+                    {
+                        voice.DelayFrames -= kBlock;
+                        continue;
+                    }
+                    first = voice.Graph ? 0u : static_cast<uint32_t>(voice.DelayFrames);
+                    voice.DelayFrames = 0;
+                }
                 bool running = true;
                 state.VoiceBuffer.fill(0.0f);
-                if (voice.Waiting)
-                    running = false; // (stopped before it was ever heard)
+                if (paused || voice.Waiting || voice.DelayFrames > 0)
+                    running = false; // (stopped while it was silent: paused, or before it was ever heard)
                 else
                 {
                     running = voice.Graph ? MixGraphBlock(state, voice, state.VoiceBuffer.data(), slot)
-                                          : MixVoiceBlock(state, voice, state.VoiceBuffer.data());
+                                          : MixVoiceBlock(state, voice, state.VoiceBuffer.data(), first);
+                    state.VoiceFrame[slot].store(voice.Frame, std::memory_order_relaxed);
                     // A virtual voice's source ran (its playhead is where it would be); the rest -- Steam Audio, its bus -- only
                     // while it fades out, and from its first block back.
                     if (!voice.Virtual || voice.AudibleApplied > 0.0f)
@@ -1326,6 +1427,7 @@ namespace NoxAudio
                 state.Block[i * 2] = std::clamp(master.Left[i], -1.0f, 1.0f);
                 state.Block[i * 2 + 1] = std::clamp(master.Right[i], -1.0f, 1.0f);
             }
+            state.MixedFrames.fetch_add(kBlock, std::memory_order_relaxed);
         }
 
         void WriteOutput(State& state)
@@ -1507,7 +1609,7 @@ namespace NoxAudio
         {
             const AudioPlayDesc& desc = voice.Desc;
             MixParams params;
-            const float volume = std::max(desc.Volume, 0.0f) * std::max(voice.Environment.Volume, 0.0f);
+            const float volume = std::max(voice.Environment.Volume, 0.0f); // (Desc.Volume is the mixer's Level)
             float doppler = 1.0f;
             if (!desc.Spatial)
             {
@@ -1560,13 +1662,40 @@ namespace NoxAudio
             return params;
         }
 
-        // How loud a voice is heard, before the mixer's buses: its volume, its Audio Volume's, its distance curve (0: out of earshot).
-        float Audibility(const State& state, const AudioPlayDesc& desc, const AudioVoiceEnvironment& environment)
+        // Seconds: the wall clock; offline what has been rendered, so a test's timing does not depend on how fast it runs.
+        double Now(const State& state)
         {
-            float gain = std::max(desc.Volume, 0.0f) * std::max(environment.Volume, 0.0f);
+            if (state.Offline)
+                return static_cast<double>(state.MixedFrames.load(std::memory_order_relaxed)) / state.SampleRate;
+            return static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count()) * 1e-9;
+        }
+
+        // A voice's volume now (on its way during a FadeTo).
+        float VolumeNow(const State& state, const GameVoice& voice)
+        {
+            const double now = Now(state);
+            if (now >= voice.LevelEnd || voice.LevelEnd <= voice.LevelStart)
+                return voice.Desc.Volume;
+            const float t = static_cast<float>(std::max(now - voice.LevelStart, 0.0) / (voice.LevelEnd - voice.LevelStart));
+            return voice.LevelFrom + (voice.Desc.Volume - voice.LevelFrom) * t;
+        }
+
+        // How loud a voice is heard, before the mixer's buses: its volume, its Audio Volume's, its distance curve (0: out of earshot).
+        float Audibility(const State& state, const AudioPlayDesc& desc, const AudioVoiceEnvironment& environment, float volume)
+        {
+            float gain = std::max(volume, 0.0f) * std::max(environment.Volume, 0.0f);
             if (desc.Spatial)
                 gain *= Attenuate(static_cast<float>(glm::length(desc.Position - state.ListenerPosition)) * WorldUnits::ToMeters(1.0f), desc.Spatialization);
             return gain;
+        }
+        float Audibility(const State& state, const AudioPlayDesc& desc, const AudioVoiceEnvironment& environment)
+        {
+            return Audibility(state, desc, environment, desc.Volume);
+        }
+        // (a fading voice counts as loud as the louder of where it is and where it goes)
+        float Audibility(const State& state, const GameVoice& voice)
+        {
+            return Audibility(state, voice.Desc, voice.Environment, std::max(VolumeNow(state, voice), voice.Desc.Volume));
         }
         constexpr float kInaudible = 1e-4f; // -80 dB
 
@@ -1574,7 +1703,7 @@ namespace NoxAudio
         constexpr float kRealBonus = 1.25f;
         float VoiceScore(const State& state, const GameVoice& voice)
         {
-            return Audibility(state, voice.Desc, voice.Environment) * std::max(voice.Desc.Sound.Priority, 0.0f) * (voice.Virtual ? 1.0f : kRealBonus);
+            return Audibility(state, voice) * std::max(voice.Desc.Sound.Priority, 0.0f) * (voice.Virtual ? 1.0f : kRealBonus);
         }
 
         // A new voice starts virtual out of earshot, or when as many real voices outrank it as the budget allows: it is not heard for a
@@ -1595,8 +1724,6 @@ namespace NoxAudio
             return above >= state.MaxRealVoices;
         }
 
-        double Now() { return static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count()) * 1e-9; }
-
         // A new instance of a sound asset against its concurrency (Unreal's Sound Concurrency): its Retrigger Time, and at Max
         // Count the rule -- refuse it, or stop one of the playing ones for it. False: it does not start.
         bool AdmitVoice(State& state, const AudioPlayDesc& desc)
@@ -1604,10 +1731,10 @@ namespace NoxAudio
             if (desc.SoundAsset == 0)
                 return true;
             const AudioSoundSettings& settings = desc.Sound;
-            const double now = Now();
+            const double now = Now(state) + std::max(desc.Delay, 0.0f); // (when it is heard: three delayed starts are three starts)
             if (settings.RetriggerTime > 0.0f)
                 if (const auto found = state.LastSoundStart.find(desc.SoundAsset);
-                    found != state.LastSoundStart.end() && now - found->second < static_cast<double>(settings.RetriggerTime))
+                    found != state.LastSoundStart.end() && std::abs(now - found->second) < static_cast<double>(settings.RetriggerTime) - 1e-6)
                     return false;
             if (settings.MaxCount > 0)
             {
@@ -1632,7 +1759,7 @@ namespace NoxAudio
                         case AudioConcurrencyRule::StopFarthest:
                             value = voice.Desc.Spatial ? static_cast<float>(glm::length(voice.Desc.Position - state.ListenerPosition)) * metersPerUnit : 0.0f;
                             break;
-                        case AudioConcurrencyRule::StopQuietest: value = -Audibility(state, voice.Desc, voice.Environment); break;
+                        case AudioConcurrencyRule::StopQuietest: value = -Audibility(state, voice); break;
                         case AudioConcurrencyRule::PreventNew: break;
                         }
                         if (victim < 0 || value > victimValue)
@@ -1653,6 +1780,57 @@ namespace NoxAudio
             }
             state.LastSoundStart[desc.SoundAsset] = now;
             return true;
+        }
+
+        // The slot a new voice gets. Slots are free again only after a voice's fade out, so the last kStealReserve of them are kept
+        // for that: beyond the others a new sound takes over from the least important one playing (how loud it is heard x its
+        // priority; one-shots before loops, the older of two alike), or does not start when it would be that one itself.
+        // UINT32_MAX: none.
+        constexpr uint32_t kStealReserve = 16;
+        uint32_t TakeSlot(State& state, const AudioPlayDesc& desc)
+        {
+            uint32_t playing = 0;
+            int32_t victim = -1;
+            float victimScore = 0.0f;
+            bool victimLoops = false;
+            for (uint32_t slot = 0; slot < AudioEngine::MaxVoices; ++slot)
+            {
+                const GameVoice& voice = state.GameVoices[slot];
+                if (!voice.Alive || voice.StopSent)
+                    continue;
+                ++playing;
+                const bool loops = voice.Desc.Loop;
+                const float score = VoiceScore(state, voice);
+                if (victim < 0 || (victimLoops && !loops) ||
+                    (victimLoops == loops && (score < victimScore || (score == victimScore && voice.StartedAt < state.GameVoices[victim].StartedAt))))
+                {
+                    victim = static_cast<int32_t>(slot);
+                    victimScore = score;
+                    victimLoops = loops;
+                }
+            }
+            bool refused = state.FreeSlots.empty();
+            if (!refused && playing >= AudioEngine::MaxVoices - kStealReserve)
+            {
+                const float score = Audibility(state, desc, desc.Environment) * std::max(desc.Sound.Priority, 0.0f) * kRealBonus;
+                if (score < victimScore || (victimLoops && !desc.Loop && score <= victimScore))
+                    refused = true;
+                else
+                {
+                    const GameVoice& stopped = state.GameVoices[victim];
+                    AudioEngine::Stop((static_cast<uint64_t>(stopped.Generation) << 32) | static_cast<uint32_t>(victim), 0.01f);
+                    ++state.StolenVoices;
+                }
+            }
+            if (!refused)
+                return state.FreeSlots.back();
+            const double now = Now(state);
+            if (now - state.LastVoiceLimitWarning > 2.0)
+            {
+                NOXAUDIO_WARN("Audio: {} sounds are playing; a less important new one was not started", playing);
+                state.LastVoiceLimitWarning = now;
+            }
+            return UINT32_MAX;
         }
 
         // A new voice will be traced by the direct simulation (AudioEngine::Update): it then waits for its first result.
@@ -2305,20 +2483,91 @@ namespace NoxAudio
         }
     }
 
+    namespace
+    {
+        State& CreateState()
+        {
+            s_State = new State();
+            State& state = *s_State;
+            for (auto& meter : state.BusMeters)
+                meter.store(0.0f);
+            for (MixVoice& voice : state.MixVoices)
+                voice.Staging.resize(static_cast<size_t>(kStagingFrames) * 2);
+            state.FreeSlots.reserve(AudioEngine::MaxVoices);
+            for (uint32_t slot = AudioEngine::MaxVoices; slot-- > 0;)
+                state.FreeSlots.push_back(slot);
+            return state;
+        }
+
+        // The buses and Steam Audio's effects, at the state's sample rate (a device's, or the offline one).
+        void CreateMixer(State& state)
+        {
+            // Until the project's mixer arrives (AudioMixer): Master alone.
+            state.Layout = BuildLayout(state, MasterOnlyLayout());
+            state.GameLayout = state.Layout;
+            state.BusIndex = { { kAudioBusMaster, 0u } };
+            // Steam Audio: its context and HRTF, and every voice slot's direct, binaural and panning effects (made once: nothing
+            // allocates while mixing). Without it, 3D voices are panned by the engine itself.
+            if (SpatialAudio::Init(state.SampleRate, kBlock))
+            {
+                IPLAudioSettings audio{ static_cast<IPLint32>(state.SampleRate), static_cast<IPLint32>(kBlock) };
+                IPLDirectEffectSettings direct{ 1 };
+                IPLBinauralEffectSettings binaural{ SpatialAudio::Hrtf() };
+                IPLPanningEffectSettings panning{};
+                panning.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+                bool created = true;
+                for (uint32_t slot = 0; slot < AudioEngine::MaxVoices && created; ++slot)
+                {
+                    created = iplDirectEffectCreate(SpatialAudio::Context(), &audio, &direct, &state.DirectEffects[slot]) == IPL_STATUS_SUCCESS &&
+                              iplBinauralEffectCreate(SpatialAudio::Context(), &audio, &binaural, &state.BinauralEffects[slot]) == IPL_STATUS_SUCCESS &&
+                              iplPanningEffectCreate(SpatialAudio::Context(), &audio, &panning, &state.PanningEffects[slot]) == IPL_STATUS_SUCCESS;
+                }
+                // Reflections: the pool's convolution effects, the mixer they sum into, and one decoder.
+                IPLReflectionEffectSettings reflection{};
+                reflection.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
+                reflection.irSize = static_cast<IPLint32>(SpatialAudio::MaxReflectionDuration * static_cast<float>(state.SampleRate));
+                reflection.numChannels = SpatialAudio::ReflectionChannels;
+                for (IPLReflectionEffect& effect : state.ReflectionEffects)
+                    if (created && iplReflectionEffectCreate(SpatialAudio::Context(), &audio, &reflection, &effect) != IPL_STATUS_SUCCESS)
+                        effect = nullptr;
+                IPLAmbisonicsDecodeEffectSettings decode{};
+                decode.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+                decode.hrtf = SpatialAudio::Hrtf();
+                decode.maxOrder = SpatialAudio::ReflectionOrder;
+                if (created && (iplAmbisonicsDecodeEffectCreate(SpatialAudio::Context(), &audio, &decode, &state.ReflectionDecode) != IPL_STATUS_SUCCESS ||
+                                iplReflectionMixerCreate(SpatialAudio::Context(), &audio, &reflection, &state.ReflectionMixer) != IPL_STATUS_SUCCESS))
+                {
+                    if (state.ReflectionDecode)
+                        iplAmbisonicsDecodeEffectRelease(&state.ReflectionDecode);
+                    state.ReflectionDecode = nullptr; // (no reflections)
+                }
+                // Pathing: every slot's path effect (order-1 paths, spatialized to stereo with the HRTF or panning).
+                IPLPathEffectSettings path{};
+                path.maxOrder = SpatialAudio::ReflectionOrder;
+                path.spatialize = IPL_TRUE;
+                path.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
+                path.hrtf = SpatialAudio::Hrtf();
+                for (IPLPathEffect& effect : state.PathEffects)
+                    if (created && iplPathEffectCreate(SpatialAudio::Context(), &audio, &path, &effect) != IPL_STATUS_SUCCESS)
+                        effect = nullptr;
+                state.ReflectionOwner.fill(-1);
+                state.ReflectionVoice.fill(-1);
+                state.PathingVoice.fill(-1);
+                for (int32_t slot = 0; slot < SpatialAudio::MaxReflectionSources; ++slot)
+                    state.ReflectionSources[slot] = SpatialAudio::ReflectionSource(slot);
+                state.ListenerReverbSource = SpatialAudio::ListenerReverbSource();
+                state.SteamAudio = created;
+                if (!created)
+                    NOXAUDIO_ERROR("Steam Audio: the voices' effects could not be created -- 3D sounds are panned without it");
+            }
+        }
+    }
+
     void AudioEngine::Init(bool openDevice)
     {
         if (s_State)
             return;
-        s_State = new State();
-        State& state = *s_State;
-        for (auto& meter : state.BusMeters)
-            meter.store(0.0f);
-        for (MixVoice& voice : state.MixVoices)
-            voice.Staging.resize(static_cast<size_t>(kStagingFrames) * 2);
-        state.FreeSlots.reserve(MaxVoices);
-        for (uint32_t slot = MaxVoices; slot-- > 0;)
-            state.FreeSlots.push_back(slot);
-
+        State& state = CreateState();
         if (!openDevice)
         {
             NOXAUDIO_INFO("Audio: no output device (headless) -- sound is off");
@@ -2342,64 +2591,7 @@ namespace NoxAudio
         state.PeriodFrames = state.Device.playback.internalPeriodSizeInFrames;
         state.DeviceBufferFrames = state.PeriodFrames * std::max<uint32_t>(state.Device.playback.internalPeriods, 1);
         state.DeviceName = state.Device.playback.name;
-        // Until the project's mixer arrives (AudioMixer): Master alone.
-        state.Layout = BuildLayout(state, MasterOnlyLayout());
-        state.GameLayout = state.Layout;
-        state.BusIndex = { { kAudioBusMaster, 0u } };
-        // Steam Audio: its context and HRTF, and every voice slot's direct, binaural and panning effects (made once: nothing
-        // allocates while mixing). Without it, 3D voices are panned by the engine itself.
-        if (SpatialAudio::Init(state.SampleRate, kBlock))
-        {
-            IPLAudioSettings audio{ static_cast<IPLint32>(state.SampleRate), static_cast<IPLint32>(kBlock) };
-            IPLDirectEffectSettings direct{ 1 };
-            IPLBinauralEffectSettings binaural{ SpatialAudio::Hrtf() };
-            IPLPanningEffectSettings panning{};
-            panning.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
-            bool created = true;
-            for (uint32_t slot = 0; slot < MaxVoices && created; ++slot)
-            {
-                created = iplDirectEffectCreate(SpatialAudio::Context(), &audio, &direct, &state.DirectEffects[slot]) == IPL_STATUS_SUCCESS &&
-                          iplBinauralEffectCreate(SpatialAudio::Context(), &audio, &binaural, &state.BinauralEffects[slot]) == IPL_STATUS_SUCCESS &&
-                          iplPanningEffectCreate(SpatialAudio::Context(), &audio, &panning, &state.PanningEffects[slot]) == IPL_STATUS_SUCCESS;
-            }
-            // Reflections: the pool's convolution effects, the mixer they sum into, and one decoder.
-            IPLReflectionEffectSettings reflection{};
-            reflection.type = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
-            reflection.irSize = static_cast<IPLint32>(SpatialAudio::MaxReflectionDuration * static_cast<float>(state.SampleRate));
-            reflection.numChannels = SpatialAudio::ReflectionChannels;
-            for (IPLReflectionEffect& effect : state.ReflectionEffects)
-                if (created && iplReflectionEffectCreate(SpatialAudio::Context(), &audio, &reflection, &effect) != IPL_STATUS_SUCCESS)
-                    effect = nullptr;
-            IPLAmbisonicsDecodeEffectSettings decode{};
-            decode.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
-            decode.hrtf = SpatialAudio::Hrtf();
-            decode.maxOrder = SpatialAudio::ReflectionOrder;
-            if (created && (iplAmbisonicsDecodeEffectCreate(SpatialAudio::Context(), &audio, &decode, &state.ReflectionDecode) != IPL_STATUS_SUCCESS ||
-                            iplReflectionMixerCreate(SpatialAudio::Context(), &audio, &reflection, &state.ReflectionMixer) != IPL_STATUS_SUCCESS))
-            {
-                if (state.ReflectionDecode)
-                    iplAmbisonicsDecodeEffectRelease(&state.ReflectionDecode);
-                state.ReflectionDecode = nullptr; // (no reflections)
-            }
-            // Pathing: every slot's path effect (order-1 paths, spatialized to stereo with the HRTF or panning).
-            IPLPathEffectSettings path{};
-            path.maxOrder = SpatialAudio::ReflectionOrder;
-            path.spatialize = IPL_TRUE;
-            path.speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_STEREO;
-            path.hrtf = SpatialAudio::Hrtf();
-            for (IPLPathEffect& effect : state.PathEffects)
-                if (created && iplPathEffectCreate(SpatialAudio::Context(), &audio, &path, &effect) != IPL_STATUS_SUCCESS)
-                    effect = nullptr;
-            state.ReflectionOwner.fill(-1);
-            state.ReflectionVoice.fill(-1);
-            state.PathingVoice.fill(-1);
-            for (int32_t slot = 0; slot < SpatialAudio::MaxReflectionSources; ++slot)
-                state.ReflectionSources[slot] = SpatialAudio::ReflectionSource(slot);
-            state.ListenerReverbSource = SpatialAudio::ListenerReverbSource();
-            state.SteamAudio = created;
-            if (!created)
-                NOXAUDIO_ERROR("Steam Audio: the voices' effects could not be created -- 3D sounds are panned without it");
-        }
+        CreateMixer(state);
         if (ma_pcm_rb_init(ma_format_f32, 2, kOutputRingFrames, nullptr, nullptr, &state.Output) != MA_SUCCESS ||
             ma_event_init(&state.MixerWake) != MA_SUCCESS)
         {
@@ -2421,6 +2613,39 @@ namespace NoxAudio
                       state.PeriodFrames, kBlock, 1000.0 * kBlock / state.SampleRate);
     }
 
+    void AudioEngine::InitOffline(uint32_t sampleRate)
+    {
+        if (s_State)
+            return;
+        State& state = CreateState();
+        state.SampleRate = std::clamp<uint32_t>(sampleRate, 8000, 192000);
+        state.DeviceName = "Offline";
+        CreateMixer(state);
+        state.Offline = true;
+        state.DeviceOpen = true;
+    }
+
+    void AudioEngine::RenderOffline(float* interleaved, uint32_t blocks)
+    {
+        if (!IsAvailable() || !s_State->Offline)
+            return;
+        State& state = *s_State;
+        for (uint32_t block = 0; block < blocks; ++block)
+        {
+            for (const std::shared_ptr<StreamState>& stream : state.Streams)
+                FillStream(*stream);
+            for (const std::shared_ptr<AudioClipStream>& stream : state.ClipStreams)
+                stream->Fill();
+            MixBlock(state);
+            std::memcpy(interleaved + static_cast<size_t>(block) * kBlock * 2, state.Block.data(), sizeof(float) * kBlock * 2);
+        }
+    }
+
+    double AudioEngine::GetMixerTime()
+    {
+        return s_State ? static_cast<double>(s_State->MixedFrames.load(std::memory_order_relaxed)) / s_State->SampleRate : 0.0;
+    }
+
     void AudioEngine::Shutdown()
     {
         if (!s_State)
@@ -2428,15 +2653,18 @@ namespace NoxAudio
         State& state = *s_State;
         if (state.DeviceOpen)
         {
-            ma_device_stop(&state.Device);
-            state.Running.store(false, std::memory_order_release);
-            ma_event_signal(&state.MixerWake);
-            state.StreamWake.notify_all();
-            state.MixerThread.join();
-            state.StreamThread.join();
-            ma_device_uninit(&state.Device);
-            ma_event_uninit(&state.MixerWake);
-            ma_pcm_rb_uninit(&state.Output);
+            if (!state.Offline)
+            {
+                ma_device_stop(&state.Device);
+                state.Running.store(false, std::memory_order_release);
+                ma_event_signal(&state.MixerWake);
+                state.StreamWake.notify_all();
+                state.MixerThread.join();
+                state.StreamThread.join();
+                ma_device_uninit(&state.Device);
+                ma_event_uninit(&state.MixerWake);
+                ma_pcm_rb_uninit(&state.Output);
+            }
             // The mixer has stopped: the layout it ran, and every one it handed back, are the game thread's to free.
             FreeRetiredLayouts(state);
             Command command;
@@ -2482,18 +2710,9 @@ namespace NoxAudio
         State& state = *s_State;
         if (!AdmitVoice(state, desc))
             return 0;
-        if (state.FreeSlots.empty())
-        {
-            const double now = static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count()) * 1e-9;
-            if (now - state.LastVoiceLimitWarning > 2.0)
-            {
-                NOXAUDIO_WARN("Audio: all {} voices are playing; a new sound was not started", MaxVoices);
-                state.LastVoiceLimitWarning = now;
-            }
+        const uint32_t slot = TakeSlot(state, desc);
+        if (slot == UINT32_MAX)
             return 0;
-        }
-
-        const uint32_t slot = state.FreeSlots.back();
         GameVoice& voice = state.GameVoices[slot];
         const Ref<AudioClip>& clip = desc.Clip;
         const uint64_t startFrame = static_cast<uint64_t>(std::max(desc.StartTime, 0.0f) * static_cast<float>(clip->GetSampleRate()));
@@ -2513,6 +2732,10 @@ namespace NoxAudio
                 return 0;
             }
             stream->RingReady = true;
+            // Sounds that must stay in step start with sound at hand (the clip's first second is decoded already): none of them
+            // waits for the stream thread while the others play.
+            if (desc.KeepTime || state.Offline)
+                FillStream(*stream);
         }
         else if (startFrame >= clip->GetFrameCount())
             return 0;
@@ -2542,10 +2765,14 @@ namespace NoxAudio
         command.Rate = params.Rate;
         FillSpatial(command, params, voice);
         command.WaitForSimulation = WillSimulate(state, desc);
-        voice.StartedAt = Now();
+        voice.StartedAt = Now(state) + std::max(desc.Delay, 0.0f);
         voice.Virtual = StartsVirtual(state, desc, slot);
         command.Virtual = voice.Virtual;
         command.Value = std::max(desc.FadeIn, 0.0f);
+        command.Level = std::max(desc.Volume, 0.0f);
+        command.Seconds = std::max(desc.Delay, 0.0f);
+        command.EqualPower = desc.FadeCurve == AudioFadeCurve::EqualPower;
+        command.KeepTime = desc.KeepTime;
         command.Flag = desc.Loop;
         command.LowPass = desc.Environment.LowPassHz;
         command.SendBus = static_cast<int16_t>(desc.Environment.SendBus ? BusOf(state, desc.Environment.SendBus) : -1);
@@ -2569,28 +2796,12 @@ namespace NoxAudio
         return (static_cast<uint64_t>(voice.Generation) << 32) | slot;
     }
 
-    namespace
-    {
-        uint32_t TakeSlot(State& state)
-        {
-            if (!state.FreeSlots.empty())
-                return state.FreeSlots.back();
-            const double now = static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count()) * 1e-9;
-            if (now - state.LastVoiceLimitWarning > 2.0)
-            {
-                NOXAUDIO_WARN("Audio: all {} voices are playing; a new sound was not started", AudioEngine::MaxVoices);
-                state.LastVoiceLimitWarning = now;
-            }
-            return UINT32_MAX;
-        }
-    }
-
     AudioVoiceHandle AudioEngine::PlayGraph(const AudioPlayDesc& desc)
     {
         State& state = *s_State;
         if (!AdmitVoice(state, desc))
             return 0;
-        const uint32_t slot = TakeSlot(state);
+        const uint32_t slot = TakeSlot(state, desc);
         if (slot == UINT32_MAX)
             return 0;
         GameVoice& voice = state.GameVoices[slot];
@@ -2620,10 +2831,14 @@ namespace NoxAudio
         command.Rate = params.Rate;
         FillSpatial(command, params, voice);
         command.WaitForSimulation = WillSimulate(state, desc);
-        voice.StartedAt = Now();
+        voice.StartedAt = Now(state) + std::max(desc.Delay, 0.0f);
         voice.Virtual = StartsVirtual(state, desc, slot);
         command.Virtual = voice.Virtual;
         command.Value = std::max(desc.FadeIn, 0.0f);
+        command.Level = std::max(desc.Volume, 0.0f);
+        command.Seconds = std::max(desc.Delay, 0.0f);
+        command.EqualPower = desc.FadeCurve == AudioFadeCurve::EqualPower;
+        command.KeepTime = desc.KeepTime;
         command.LowPass = desc.Environment.LowPassHz;
         command.SendBus = static_cast<int16_t>(desc.Environment.SendBus ? BusOf(state, desc.Environment.SendBus) : -1);
         command.SendGain = command.SendBus >= 0 ? std::max(desc.Environment.SendLevel, 0.0f) : 0.0f;
@@ -2719,8 +2934,61 @@ namespace NoxAudio
 
     void AudioEngine::SetVolume(AudioVoiceHandle handle, float volume)
     {
-        if (GameVoice* voice = Find(s_State, handle))
-            voice->Desc.Volume = volume;
+        // (the same volume set every frame -- an Audio Source's -- lets a fade on its way there go on)
+        if (const GameVoice* voice = Find(s_State, handle); voice && voice->Desc.Volume != std::max(volume, 0.0f))
+            FadeTo(handle, volume, 0.0f);
+    }
+
+    void AudioEngine::FadeTo(AudioVoiceHandle handle, float volume, float seconds)
+    {
+        GameVoice* voice = Find(s_State, handle);
+        if (!voice || voice->StopSent)
+            return;
+        Command command;
+        command.Type = CommandType::Level;
+        command.Slot = SlotOf(handle);
+        command.Value = std::max(volume, 0.0f);
+        command.Seconds = std::max(seconds, 0.0f);
+        if (!Push(*s_State, command))
+            return;
+        voice->LevelFrom = VolumeNow(*s_State, *voice);
+        voice->LevelStart = Now(*s_State);
+        voice->LevelEnd = voice->LevelStart + command.Seconds;
+        voice->Desc.Volume = command.Value;
+    }
+
+    float AudioEngine::GetVolume(AudioVoiceHandle handle)
+    {
+        const GameVoice* voice = Find(s_State, handle);
+        return voice ? VolumeNow(*s_State, *voice) : 0.0f;
+    }
+
+    float AudioEngine::GetPlaybackTime(AudioVoiceHandle handle)
+    {
+        const GameVoice* voice = Find(s_State, handle);
+        if (!voice)
+            return 0.0f;
+        if (!voice->Desc.Clip)
+            return static_cast<float>(std::max(Now(*s_State) - voice->StartedAt, 0.0)); // (a graph has no playhead)
+        const Ref<AudioClip>& clip = voice->Desc.Clip;
+        int64_t frame = s_State->VoiceFrame[SlotOf(handle)].load(std::memory_order_relaxed);
+        if (voice->Stream) // (its playhead is counted from where it started)
+            frame += static_cast<int64_t>(std::max(voice->Desc.StartTime, 0.0f) * static_cast<float>(clip->GetSampleRate()));
+        const int64_t length = std::max<int64_t>(static_cast<int64_t>(clip->GetFrameCount()), 1);
+        frame = voice->Desc.Loop ? frame % length : std::min(frame, length);
+        return static_cast<float>(static_cast<double>(frame) / clip->GetSampleRate());
+    }
+
+    void AudioEngine::BeginBatch()
+    {
+        if (IsAvailable())
+            s_State->Commands.Hold();
+    }
+
+    void AudioEngine::EndBatch()
+    {
+        if (IsAvailable())
+            s_State->Commands.Release();
     }
 
     void AudioEngine::SetPitch(AudioVoiceHandle handle, float pitch)
@@ -3018,7 +3286,7 @@ namespace NoxAudio
                 GameVoice& voice = state.GameVoices[slot];
                 if (!voice.Alive || voice.StopSent)
                     continue;
-                if (Audibility(state, voice.Desc, voice.Environment) < kInaudible)
+                if (Audibility(state, voice) < kInaudible)
                     wantVirtual[slot] = true;
                 else
                     ranked.emplace_back(VoiceScore(state, voice), slot);
@@ -3127,6 +3395,7 @@ namespace NoxAudio
             if (voice.Stream || (voice.Graph && !voice.Graph->GetStreams().empty()))
                 ++stats.StreamingVoices;
         }
+        stats.StolenVoices = state.StolenVoices;
         stats.Underruns = state.Underruns.load(std::memory_order_relaxed);
         stats.StreamStarvations = state.Starvations.load(std::memory_order_relaxed);
         stats.MixBlockMilliseconds = state.MixAverage.load(std::memory_order_relaxed);

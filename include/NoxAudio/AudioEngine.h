@@ -54,6 +54,10 @@ namespace NoxAudio
         bool operator==(const AudioVoiceEnvironment&) const = default;
     };
 
+    // How a voice's fades (FadeIn, Stop) run: Linear, or EqualPower for sounds that cross-fade over the same time (music): their
+    // loudness together stays the same all the way.
+    enum class AudioFadeCurve : uint8_t { Linear = 0, EqualPower };
+
     struct AudioPlayDesc
     {
         Ref<AudioClip> Clip;
@@ -69,6 +73,12 @@ namespace NoxAudio
         AudioSpatialSettings Spatialization;
         float StartTime = 0.0f;
         float FadeIn = 0.0f;
+        AudioFadeCurve FadeCurve = AudioFadeCurve::Linear; // FadeIn's and Stop's
+        // Seconds until its first frame (time in which it is paused does not count): exact to the frame, an audio graph's to the block.
+        float Delay = 0.0f;
+        // For streams that must stay in step (music layers): it starts with its first second decoded, and frames that were not
+        // decoded in time are skipped, never played late.
+        bool KeepTime = false;
         AudioVoiceEnvironment Environment;
         uint64_t SoundAsset = 0;
         AudioSoundSettings Sound;
@@ -87,6 +97,7 @@ namespace NoxAudio
         uint32_t StreamingVoices = 0;
         uint64_t Underruns = 0;
         uint64_t StreamStarvations = 0;
+        uint64_t StolenVoices = 0;  // stopped so far to make room for a more important sound
         float MixBlockMilliseconds = 0.0f;
         float MixBlockMaxMilliseconds = 0.0f;
         float BlockMilliseconds = 0.0f;
@@ -140,6 +151,11 @@ namespace NoxAudio
         static constexpr uint32_t BlockFrames = 256;
 
         static void Init(bool openDevice = true);
+        // Without a device: RenderOffline mixes on the calling thread, `blocks` x BlockFrames stereo frames at a time, and time is
+        // what has been rendered. The same calls give the same samples: for tests and for rendering a mix to a file.
+        static void InitOffline(uint32_t sampleRate = 48000);
+        static void RenderOffline(float* interleaved, uint32_t blocks);
+        static double GetMixerTime(); // seconds mixed since Init
         static void Shutdown();
         static bool IsAvailable();
 
@@ -150,6 +166,14 @@ namespace NoxAudio
         static void Stop(AudioVoiceHandle voice, float fadeOutSeconds = 0.0f);
         static bool IsPlaying(AudioVoiceHandle voice);
         static void SetVolume(AudioVoiceHandle voice, float volume);
+        // To another volume over a time, on the mixer thread (even when the game hitches). SetVolume and FadeTo replace each other.
+        static void FadeTo(AudioVoiceHandle voice, float volume, float seconds);
+        static float GetVolume(AudioVoiceHandle voice);        // now (during a FadeTo: where it is)
+        static float GetPlaybackTime(AudioVoiceHandle voice);  // seconds into its clip
+        // Everything between the two reaches the mixer in one piece: sounds started together start on the same frame, a sound that
+        // fades out and the one that fades in for it do it over the same frames. Batches may nest.
+        static void BeginBatch();
+        static void EndBatch();
         static void SetPitch(AudioVoiceHandle voice, float pitch);
         static void SetPosition(AudioVoiceHandle voice, const glm::dvec3& position);
         static void SetSpatialization(AudioVoiceHandle voice, const AudioSpatialSettings& settings);

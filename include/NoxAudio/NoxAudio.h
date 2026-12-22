@@ -22,6 +22,7 @@
 #include "NoxAudio/GraphEvalContext.h"
 #include "NoxAudio/AudioGraph.h"
 #include "NoxAudio/Music.h"
+#include "NoxAudio/MusicPlayer.h"
 #include "NoxAudio/AcousticData.h"
 #include "NoxAudio/SpatialAudio.h"
 #include "NoxAudio/AcousticBake.h"
