@@ -85,7 +85,8 @@ void TestInstrumentRange()
         }
 
     // In tune, low to high.
-    for (const char* name : { "Harp", "Nylon Guitar", "Steel Guitar", "Pizzicato", "Banjo", "Electric Bass", "Piano", "Marimba", "Kalimba", "Strings", "Organ" })
+    for (const char* name : { "Harp", "Nylon Guitar", "Steel Guitar", "Pizzicato", "Banjo", "Electric Bass", "Piano", "Marimba", "Kalimba", "Strings", "Organ",
+                               "Classical Guitar", "Upright Piano", "String Ensemble" })
         for (int32_t key : { 40, 52, 64, 76, 88 })
         {
             MusicSong song;

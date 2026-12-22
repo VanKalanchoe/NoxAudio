@@ -533,6 +533,7 @@ namespace NoxAudio
     void RegisterMusicNodeTypes()
     {
         RegisterSynthNodeTypes();
+        RegisterPhysicalNodeTypes();
         {
             NodeTypeDesc desc;
             desc.TypeName = "Note Clip";

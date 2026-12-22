@@ -2,6 +2,7 @@
 // per note), Standard MIDI file import (TinyMidiLoader, zlib licence, src/ThirdParty/tml.h), WAV writing and the test songs.
 
 #include "NoxAudio/Music.h"
+#include "NaturalInstruments.h"
 
 #include "NoxAudio/AudioAnalysis.h"
 #include "NoxAudio/AudioDSP.h"
@@ -605,13 +606,16 @@ namespace NoxAudio
         // (an Instrument node saves its choice as an index: new instruments go at the end)
         for (const VoiceInstrument& instrument : VoiceInstruments())
             names.push_back(instrument.Name);
+        names.insert(names.end(), NaturalInstrumentNames().begin(), NaturalInstrumentNames().end());
         return names;
     }
 
-    bool IsDrumKit(const std::string& instrument) { return instrument == "Studio Kit" || instrument == "Electronic Kit" || instrument == "Hand Drums"; }
+    bool IsDrumKit(const std::string& instrument) { return instrument == "Studio Kit" || instrument == "Electronic Kit" || instrument == "Hand Drums" || instrument == "Hand Percussion"; }
 
     bool MakeBuiltInInstrument(const std::string& name, NodeGraph& outGraph)
     {
+        if (MakeNaturalInstrument(name, outGraph))
+            return true;
         GraphBuilder b;
         if (name == "Flute")
         {
@@ -1161,7 +1165,7 @@ namespace NoxAudio
         {
             auto isBusEffect = [](const std::string& type)
             {
-                return type == "Reverb" || type == "Delay" || type == "Chorus" || type == "Phaser" || type == "EQ" || type == "Filter";
+                return type == "Reverb" || type == "Delay" || type == "Chorus" || type == "Phaser" || type == "EQ" || type == "Filter" || type == "Body";
             };
             auto findNode = [&](uint32_t id) -> const GraphNode*
             {
