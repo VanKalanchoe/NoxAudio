@@ -280,7 +280,7 @@ namespace NoxAudio
             for (uint32_t c = 0; c < channels; ++c)
                 samples[i * channels + c] = std::clamp(samples[i * channels + c] * gain[i], -ceiling, ceiling); // (rounding only)
         }
-        return -AudioDSP::LinearToDb(lowest);
+        return lowest < 1.0f ? -AudioDSP::LinearToDb(lowest) : 0.0f;
     }
 
     void ApplyGainDb(std::vector<float>& samples, float gainDb)

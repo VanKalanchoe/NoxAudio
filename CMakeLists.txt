@@ -18,6 +18,7 @@ if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 endif()
 
 option(NOXAUDIO_BUILD_TESTS "Build standalone NoxAudio verification tests" ON)
+option(NOXAUDIO_BUILD_TOOLS "Build noxsound, the command line renderer of .nsfx sounds and .nsong songs" ON)
 
 # -----------------------------------------------------------------------------
 # Third-Party Dependencies
@@ -127,6 +128,22 @@ if(APPLE)
     )
 elseif(UNIX)
     target_link_libraries(NoxAudio PRIVATE dl m)
+endif()
+
+# -----------------------------------------------------------------------------
+# noxsound: sounds and songs as text -> .wav / .flac
+# -----------------------------------------------------------------------------
+if(NOXAUDIO_BUILD_TOOLS)
+    add_executable(noxsound tools/noxsound/main.cpp)
+    target_link_libraries(noxsound PRIVATE NoxAudio::Core)
+    target_compile_features(noxsound PRIVATE cxx_std_20)
+    if(WIN32 AND EXISTS "${NOXAUDIO_PHONON_DLL}")
+        add_custom_command(TARGET noxsound POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NOXAUDIO_PHONON_DLL}" "$<TARGET_FILE_DIR:noxsound>")
+    elseif(EXISTS "${NOXAUDIO_PHONON_LIB}")
+        cmake_path(GET NOXAUDIO_PHONON_LIB PARENT_PATH NOXAUDIO_PHONON_DIR)
+        set_target_properties(noxsound PROPERTIES BUILD_RPATH "${NOXAUDIO_PHONON_DIR}")
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 #include "NoxAudio/AudioEffects.h"
 #include "NoxAudio/AudioGraph.h"
 #include "NoxAudio/NodeGraphTypes.h"
+#include "MixInternal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -735,6 +736,70 @@ namespace NoxAudio
         }
     }
 
+    bool RunEffect(std::vector<float>& audio, AudioEffectType type, const std::vector<std::pair<std::string, float>>& parameters, double beatSeconds,
+                   float rate, bool loop, bool send, std::string& outError)
+    {
+        const std::unique_ptr<AudioEffect> effect = CreateAudioEffect(type, rate);
+        if (!effect)
+        {
+            outError = "The effect " + std::string(AudioEffectTypeToString(type)) + " cannot be made.";
+            return false;
+        }
+        const size_t frames = audio.size() / 2;
+        const double seconds = static_cast<double>(frames) / rate;
+        auto set = [&](const char* name, float value)
+        {
+            if (const int32_t index = FindAudioEffectParameter(type, name); index >= 0)
+                effect->SetParameter(static_cast<uint32_t>(index), value);
+        };
+        for (const auto& [name, value] : parameters)
+        {
+            if (type == AudioEffectType::Delay && name == "Beats")
+            {
+                set("Time Left", static_cast<float>(value * beatSeconds * 1000.0));
+                set("Time Right", static_cast<float>(value * beatSeconds * 1000.0));
+                continue;
+            }
+            const int32_t index = FindAudioEffectParameter(type, name);
+            if (index < 0)
+            {
+                outError = "The " + std::string(AudioEffectTypeToString(type)) + " effect has no parameter \"" + name + "\".";
+                return false;
+            }
+            const AudioEffectParameterInfo& info = GetAudioEffectInfo(type).Parameters[static_cast<size_t>(index)];
+            effect->SetParameter(static_cast<uint32_t>(index), std::clamp(value, info.Min, info.Max));
+        }
+        if (send)
+        {
+            set("Wet", 0.0f);
+            set("Dry", AudioDSP::kSilenceDb);
+        }
+        const int32_t lfo = FindAudioEffectParameter(type, "Rate");
+        if (loop && lfo >= 0 && seconds > 0.0)
+            effect->SetParameter(static_cast<uint32_t>(lfo), static_cast<float>(std::max(1.0, std::round(effect->GetParameter(static_cast<uint32_t>(lfo)) * seconds)) / seconds));
+
+        std::vector<float> left(AudioEffect::MaxFrames), right(AudioEffect::MaxFrames);
+        const int warmUps = loop && seconds > 0.0 ? static_cast<int>(std::ceil(20.0 / seconds)) : 0;
+        for (int pass = 0; pass <= warmUps; ++pass)
+            for (size_t at = 0; at < frames; at += AudioEffect::MaxFrames)
+            {
+                const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, frames - at));
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    left[i] = audio[(at + i) * 2];
+                    right[i] = audio[(at + i) * 2 + 1];
+                }
+                effect->Process(left.data(), right.data(), count);
+                if (pass == warmUps)
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        audio[(at + i) * 2] = left[i];
+                        audio[(at + i) * 2 + 1] = right[i];
+                    }
+            }
+        return true;
+    }
+
     namespace
     {
         // ---- The mix of a song ------------------------------------------------------------------------------------------------
@@ -796,72 +861,6 @@ namespace NoxAudio
                     if (song.HumanizeVelocity > 0.0f)
                         note.Velocity = std::clamp(note.Velocity * (1.0f + bipolar() * song.HumanizeVelocity), 0.01f, 1.0f);
                 }
-        }
-
-        // An effect over a whole stereo buffer. A loop goes through more than once and the last time is kept, so its start already
-        // rings with its end; an LFO is tuned to come round a whole number of times, or it would jump at the seam.
-        bool RunEffect(std::vector<float>& audio, AudioEffectType type, const std::vector<std::pair<std::string, float>>& parameters, double beatSeconds,
-                       float rate, bool loop, bool send, std::string& outError)
-        {
-            const std::unique_ptr<AudioEffect> effect = CreateAudioEffect(type, rate);
-            if (!effect)
-            {
-                outError = "The effect " + std::string(AudioEffectTypeToString(type)) + " cannot be made.";
-                return false;
-            }
-            const size_t frames = audio.size() / 2;
-            const double seconds = static_cast<double>(frames) / rate;
-            auto set = [&](const char* name, float value)
-            {
-                if (const int32_t index = FindAudioEffectParameter(type, name); index >= 0)
-                    effect->SetParameter(static_cast<uint32_t>(index), value);
-            };
-            for (const auto& [name, value] : parameters)
-            {
-                if (type == AudioEffectType::Delay && name == "Beats")
-                {
-                    set("Time Left", static_cast<float>(value * beatSeconds * 1000.0));
-                    set("Time Right", static_cast<float>(value * beatSeconds * 1000.0));
-                    continue;
-                }
-                const int32_t index = FindAudioEffectParameter(type, name);
-                if (index < 0)
-                {
-                    outError = "The " + std::string(AudioEffectTypeToString(type)) + " effect has no parameter \"" + name + "\".";
-                    return false;
-                }
-                const AudioEffectParameterInfo& info = GetAudioEffectInfo(type).Parameters[static_cast<size_t>(index)];
-                effect->SetParameter(static_cast<uint32_t>(index), std::clamp(value, info.Min, info.Max));
-            }
-            if (send)
-            {
-                set("Wet", 0.0f);
-                set("Dry", AudioDSP::kSilenceDb);
-            }
-            const int32_t lfo = FindAudioEffectParameter(type, "Rate");
-            if (loop && lfo >= 0 && seconds > 0.0)
-                effect->SetParameter(static_cast<uint32_t>(lfo), static_cast<float>(std::max(1.0, std::round(effect->GetParameter(static_cast<uint32_t>(lfo)) * seconds)) / seconds));
-
-            std::vector<float> left(AudioEffect::MaxFrames), right(AudioEffect::MaxFrames);
-            const int warmUps = loop && seconds > 0.0 ? static_cast<int>(std::ceil(20.0 / seconds)) : 0;
-            for (int pass = 0; pass <= warmUps; ++pass)
-                for (size_t at = 0; at < frames; at += AudioEffect::MaxFrames)
-                {
-                    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, frames - at));
-                    for (uint32_t i = 0; i < count; ++i)
-                    {
-                        left[i] = audio[(at + i) * 2];
-                        right[i] = audio[(at + i) * 2 + 1];
-                    }
-                    effect->Process(left.data(), right.data(), count);
-                    if (pass == warmUps)
-                        for (uint32_t i = 0; i < count; ++i)
-                        {
-                            audio[(at + i) * 2] = left[i];
-                            audio[(at + i) * 2 + 1] = right[i];
-                        }
-                }
-            return true;
         }
 
         // The track's gain over the song in frames: its fader, its Fade, its ducking.
