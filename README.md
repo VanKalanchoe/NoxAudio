@@ -10,6 +10,11 @@ Standalone C++20 3D spatial audio, DSP effects, MetaSounds-style audio node-grap
 - **Audio Node Graph (`AudioGraph`)**: Composable MetaSounds-style DSP graphs with topological compilation, sub-graph inlining, live parameter/trigger modulation, and built-in synthesis/sampling/DSP nodes.
 - **3D Spatial Audio & Acoustic Baking (`SpatialAudio`, `AcousticBake`, `AcousticData`)**: Powered by Steam Audio (HRTF binaural rendering, volumetric occlusion & transmission, real-time reflections, baked probe volumes, and dynamic pathing) with raw `AcousticMesh` geometry input and zero engine coupling.
 - **Music (`Music.h`)**: Built-in instruments made of audio graphs (an STK-based physical-model **Flute** node, chip Square Lead / Pulse 25 / Triangle Bass, a Soft Pad, a Glass Bell and chip drums), note-accurate song rendering (`RenderSong`, with per-track Voices and Poly / Mono / Legato), polyphony in graphs (a **Notes** wire from a **Note Clip** node to an **Instrument** node: Voices 1-32, voice stealing in JUCE's order with a 5 ms fade, `Voices.h`), Standard MIDI import / export (`ImportMidi`, `ExportMidi`, via TinyMidiLoader), 16-bit WAV output and four demo songs (one an original start-up sound).
+- **Tuned instruments**: 33 more, on five voice nodes (Synth Voice, FM Voice, Plucked String, Struck Voice, Drum Voice): pianos, mallets, bells, guitars, harp, basses, leads, pads, strings, brass, organ and three drum kits.
+- **Songs as text (`SongFile.h`, `.nsong`)**: notes, chords, drum patterns and a mix (effects, reverb and delay sends, ducking, fades, swing, humanise), loudness in LUFS, loops without a seam, and layers rendered as files that play in step.
+- **Sound effects as text (`SoundEffect.h`, `.nsfx`)**: a layered synthesiser with 21 presets, seeds and mutation. The same text gives the same samples.
+- **Game playback**: voice stealing by priority, limits per sound, fades and batches exact to the sample, `MusicPlayer` (equal-power cross-fades, layers), `AudioEngine::InitOffline` / `RenderOffline` for tests.
+- **Measuring and writing (`AudioAnalysis.h`, `AudioFile.h`)**: LUFS, true peak, DC, loop seam, octave bands, a look-ahead limiter, a 16-bit FLAC encoder.
 - **Pluggable Engine Hooks (`AudioHooks`, `AudioLog`)**: Custom logging, virtual file system reader, profiler zones, parallel-for dispatch, world-unit scaling, and asset registries.
 
 ## Dependencies
@@ -35,6 +40,19 @@ build\Release\NoxAudioTest.exe
 ```
 
 Pass `--msvc` to `scripts\setup_build.bat` to use the MSVC toolset instead of ClangCL.
+
+## noxsound: sounds and songs from text
+
+```bat
+build\Release\noxsound.exe build Game\Audio
+build\Release\noxsound.exe build Game\Audio --only Night
+build\Release\noxsound.exe preset Laser 7
+build\Release\noxsound.exe list
+```
+
+`build` renders each sound of an `.nsfx` bank to `<name>.wav` and each `.nsong` to `<name>.flac` (its layers to `<name>.<layer>.flac`) beside
+it, or into `--out <folder>`, and prints length, loudness, peak, DC and loop seam. `check` measures files, `mutate` varies a sound, `midi`
+writes a song as MIDI. The formats are described at the top of `SongFile.h` and `SoundEffect.h`.
 
 ## CMake Integration
 
