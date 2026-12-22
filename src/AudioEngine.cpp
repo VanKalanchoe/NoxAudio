@@ -452,6 +452,7 @@ namespace NoxAudio
             // Statistics (written by the mixer and the device callback).
             std::atomic<uint64_t> Underruns{ 0 };
             std::atomic<uint64_t> Starvations{ 0 };
+            std::atomic<uint32_t> BrokenGraphs{ 0 }; // voices ended because their graph's sound was not a number
             std::atomic<float> MixAverage{ 0.0f };
             std::atomic<float> MixMax{ 0.0f };
             std::array<std::atomic<float>, AudioEngine::MaxBuses * 5> BusMeters{}; // per bus: peak L / R, RMS L / R, gain reduction
@@ -961,6 +962,15 @@ namespace NoxAudio
                 state.Starvations.fetch_add(starved, std::memory_order_relaxed);
             const float* left = graph.Left();
             const float* right = graph.Right();
+            // A graph that runs away must not reach its bus: one sample that is not a number would stay in the reverbs for good.
+            float sum = 0.0f;
+            for (uint32_t i = 0; i < kBlock; ++i)
+                sum += std::fabs(left[i]) + std::fabs(right[i]);
+            if (!std::isfinite(sum))
+            {
+                state.BrokenGraphs.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             const float stepL = (voice.TargetL - voice.GainL) / static_cast<float>(kBlock);
             const float stepR = (voice.TargetR - voice.GainR) / static_cast<float>(kBlock);
             float peakL = 0.0f, peakR = 0.0f;
@@ -1813,7 +1823,10 @@ namespace NoxAudio
             if (!refused && playing >= AudioEngine::MaxVoices - kStealReserve)
             {
                 const float score = Audibility(state, desc, desc.Environment) * std::max(desc.Sound.Priority, 0.0f) * kRealBonus;
-                if (score < victimScore || (victimLoops && !desc.Loop && score <= victimScore))
+                // The last of the reserve is for what is clearly more important: a burst of alike sounds in one frame must not use up
+                // every slot that would let the one that matters in.
+                const bool scarce = state.FreeSlots.size() <= kStealReserve / 2;
+                if (score < victimScore || (victimLoops && !desc.Loop && score <= victimScore) || (scarce && score < victimScore * 2.0f))
                     refused = true;
                 else
                 {
@@ -3273,6 +3286,8 @@ namespace NoxAudio
                 ReleaseVoice(state, finished.Slot);
         }
         FreeRetiredLayouts(state);
+        if (const uint32_t broken = state.BrokenGraphs.exchange(0, std::memory_order_relaxed))
+            NOXAUDIO_WARN("{} sound(s) stopped: their audio graph's output ran away (not a number).", broken);
 
         TrackVelocity(state.ListenerPosition, state.ListenerPrevious, state.ListenerHasPrevious, state.ListenerVelocity, deltaSeconds);
 

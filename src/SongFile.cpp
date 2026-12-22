@@ -633,6 +633,9 @@ namespace NoxAudio
             for (size_t i = 0; i < plays.size(); ++i)
                 if (!plays[i].empty())
                     Arrange(plays[i], patterns, length, how[i].Velocity, how[i].Transpose, how[i].Gate, song.Tracks[i].Notes, "Tracks > " + song.Tracks[i].Name + " > Play");
+            // In the order a Note Clip has: what a performance does to a note does not depend on how the song was written down.
+            for (MusicTrack& track : song.Tracks)
+                std::stable_sort(track.Notes.begin(), track.Notes.end(), [](const MusicNote& a, const MusicNote& b) { return a.Start < b.Start; });
             if (song.LoopBeats <= 0.0)
                 song.LoopBeats = std::ceil(std::max(length, song.LengthBeats()) / song.BeatsPerBar - 1e-6) * song.BeatsPerBar;
         }

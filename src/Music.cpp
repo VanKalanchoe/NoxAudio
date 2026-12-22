@@ -1341,6 +1341,13 @@ namespace NoxAudio
             mix = std::move(out.Interleaved);
         }
 
+        for (float v : mix)
+            if (!std::isfinite(v))
+            {
+                outError = "The song's sound is not a number: one of its instruments or effects runs away. Render its tracks one by one to find it.";
+                return false;
+            }
+
         // Trim the silent end, keep a quarter second.
         size_t frames = mix.size() / 2;
         while (!song.Loop && frames > 0 && std::fabs(mix[frames * 2 - 2]) < 1.0e-5f && std::fabs(mix[frames * 2 - 1]) < 1.0e-5f)

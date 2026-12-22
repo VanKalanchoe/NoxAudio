@@ -445,13 +445,19 @@ namespace NoxAudio
                 float frequency;
                 const float step = state.Pitch.Begin(std::clamp(std::max(run.Float(Frequency), 1.0f) * run.VoicePitch(), 20.0f, rate * 0.2f), frequency);
                 // The loop's low pass y += (x - y) * a and its delay at the note's pitch, taken off the line so the string is in tune.
-                const float keep = std::clamp(0.42f - 0.36f * brightness, 0.02f, 0.6f);
                 const float omega = kTwoPi * frequency / rate;
-                const float delayOfLow = std::atan2(keep * std::sin(omega), 1.0f - keep * std::cos(omega)) / omega;
-                const float gainOfLow = (1.0f - keep) / std::sqrt(1.0f - 2.0f * keep * std::cos(omega) + keep * keep);
                 // High strings die sooner.
                 const float decay = std::max(run.Float(DecayTime), 0.05f) * std::clamp(std::pow(220.0f / frequency, 0.6f), 0.15f, 1.6f);
-                const float open = std::min(std::exp(-6.9078f / (decay * frequency)) / gainOfLow, 0.99999f / std::min(gainOfLow, 1.0f));
+                const float turn = std::exp(-6.9078f / (decay * frequency)); // what a turn leaves of the fundamental
+                // The low pass takes some of the fundamental as well, and `open` gives it back; but it takes nothing at 0 Hz, so a loop
+                // that gives back more than it may lose would grow without end. The low pass is held where it alone takes at most half
+                // (in dB) of what a turn may lose: (1-k)^2 / (1 - 2k cos w + k^2) = turn, solved for k.
+                const float room = 1.0f + turn * (1.0f - std::cos(omega)) / std::max(1.0f - turn, 1.0e-6f);
+                const float most = room - std::sqrt(room * room - 1.0f);
+                const float keep = std::min(std::clamp(0.42f - 0.36f * brightness, 0.02f, 0.6f), most);
+                const float delayOfLow = std::atan2(keep * std::sin(omega), 1.0f - keep * std::cos(omega)) / omega;
+                const float gainOfLow = (1.0f - keep) / std::sqrt(1.0f - 2.0f * keep * std::cos(omega) + keep * keep);
+                const float open = std::min(turn / gainOfLow, 0.99999f);
                 const float hand = std::exp(-6.9078f / (std::max(run.Float(Damping), 0.02f) * frequency)) / gainOfLow;
                 const float body = std::clamp(run.Float(Body), 0.0f, 1.0f);
                 const float level = run.Float(Level) * velocity;

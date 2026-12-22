@@ -394,6 +394,7 @@ namespace
 #include "MusicTests.inl"
 #include "MixerTests.inl"
 #include "PolyphonyTests.inl"
+#include "GameAudioTests.inl"
 }
 
 int main()
@@ -409,6 +410,12 @@ int main()
     TestMusic();
     TestMixerNode();
     TestPolyphony();
+    TestInstrumentRange();
+    TestSongText();
+    TestSoundEffects();
+    TestFlacAndFinishing();
+    TestVoicesOffline();
+    TestMusicPlayer();
 
     if (g_Failures == 0)
     {
