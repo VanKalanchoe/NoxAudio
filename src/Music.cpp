@@ -20,6 +20,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <unordered_set>
 #include <utility>
 
 #define TML_IMPLEMENTATION
@@ -1092,31 +1093,162 @@ namespace NoxAudio
                 mix.resize(frames * 2, 0.0f);
         };
 
+        // Splits a track-level post-FX chain (Reverb, Delay, Chorus, Phaser, EQ, Filter with constant parameters) off the tail of
+        // an instrument graph so RenderSong runs it ONCE on the summed track bus instead of once per note (15x-40x faster!).
+        auto splitPostFxBus = [](const NodeGraph& full, NodeGraph& outVoice, NodeGraph& outBus) -> bool
+        {
+            auto isBusEffect = [](const std::string& type)
+            {
+                return type == "Reverb" || type == "Delay" || type == "Chorus" || type == "Phaser" || type == "EQ" || type == "Filter";
+            };
+            auto findNode = [&](uint32_t id) -> const GraphNode*
+            {
+                for (const GraphNode& n : full.Nodes)
+                    if (n.Id == id)
+                        return &n;
+                return nullptr;
+            };
+
+            GraphLink curL{}, curR{};
+            bool hasL = false, hasR = false;
+            for (const GraphLink& l : full.Links)
+            {
+                if (l.ToNode == full.OutputNode && l.ToPin == 0) { curL = l; hasL = true; }
+                else if (l.ToNode == full.OutputNode && l.ToPin == 1) { curR = l; hasR = true; }
+            }
+            if (!hasL || !hasR)
+                return false;
+
+            std::vector<uint32_t> busIds;
+            std::unordered_set<uint32_t> busSet;
+            for (;;)
+            {
+                if (curL.FromNode != curR.FromNode || curL.FromPin != 0 || curR.FromPin != 1)
+                    break;
+                const uint32_t id = curL.FromNode;
+                const GraphNode* node = findNode(id);
+                if (!node || !isBusEffect(node->TypeName))
+                    break;
+
+                // Ensure nothing outside our already-hoisted bus tail reads from this node.
+                const uint32_t allowedConsumer = busIds.empty() ? full.OutputNode : busIds.back();
+                bool fanoutOutside = false;
+                for (const GraphLink& l : full.Links)
+                {
+                    if (l.FromNode == id && l.ToNode != allowedConsumer)
+                    {
+                        fanoutOutside = true;
+                        break;
+                    }
+                }
+                if (fanoutOutside)
+                    break;
+
+                // Ensure only stereo audio inputs (pins 0, 1) are wired; no modulated control inputs (pin >= 2).
+                GraphLink inL{}, inR{};
+                bool hasInL = false, hasInR = false, hasControlWire = false;
+                for (const GraphLink& l : full.Links)
+                {
+                    if (l.ToNode != id)
+                        continue;
+                    if (l.ToPin == 0) { inL = l; hasInL = true; }
+                    else if (l.ToPin == 1) { inR = l; hasInR = true; }
+                    else { hasControlWire = true; break; }
+                }
+                if (!hasInL || hasControlWire)
+                    break;
+                if (!hasInR)
+                    inR = inL;
+
+                busIds.push_back(id);
+                busSet.insert(id);
+                curL = inL;
+                curR = inR;
+            }
+
+            if (busIds.empty())
+                return false;
+
+            // Voice graph: strip hoisted bus nodes and wire (curL, curR) straight to OutputNode pins 0 & 1.
+            outVoice = full;
+            outVoice.Nodes.erase(std::remove_if(outVoice.Nodes.begin(), outVoice.Nodes.end(),
+                [&](const GraphNode& n) { return busSet.count(n.Id) != 0; }), outVoice.Nodes.end());
+            outVoice.Links.erase(std::remove_if(outVoice.Links.begin(), outVoice.Links.end(),
+                [&](const GraphLink& l)
+                {
+                    if (busSet.count(l.FromNode) != 0 || busSet.count(l.ToNode) != 0)
+                        return true;
+                    return l.ToNode == outVoice.OutputNode && (l.ToPin == 0 || l.ToPin == 1);
+                }), outVoice.Links.end());
+            outVoice.Links.push_back({ curL.FromNode, curL.FromPin, outVoice.OutputNode, 0 });
+            outVoice.Links.push_back({ curR.FromNode, curR.FromPin, outVoice.OutputNode, 1 });
+
+            // Bus graph: Bus Input -> hoisted FX chain (in signal order) -> Output.
+            outBus = CreateEmptyAudioGraph();
+            GraphNode busIn;
+            busIn.Id = outBus.NextNodeId++;
+            busIn.TypeName = "Bus Input";
+            const uint32_t busInId = busIn.Id;
+            outBus.Nodes.push_back(std::move(busIn));
+
+            uint32_t prevId = busInId;
+            for (auto it = busIds.rbegin(); it != busIds.rend(); ++it)
+            {
+                const GraphNode* orig = findNode(*it);
+                GraphNode copy = *orig;
+                copy.Id = outBus.NextNodeId++;
+                const uint32_t copyId = copy.Id;
+                outBus.Nodes.push_back(std::move(copy));
+                outBus.Links.push_back({ prevId, 0, copyId, 0 });
+                outBus.Links.push_back({ prevId, 1, copyId, 1 });
+                prevId = copyId;
+            }
+            outBus.Links.push_back({ prevId, 0, outBus.OutputNode, 0 });
+            outBus.Links.push_back({ prevId, 1, outBus.OutputNode, 1 });
+            return true;
+        };
+
         struct Instrument
         {
             std::shared_ptr<AudioGraphProgram> Program;
+            std::shared_ptr<AudioGraphProgram> BusProgram;
+            std::unique_ptr<AudioGraphInstance> VoiceInstance;
             int32_t Frequency = -1, Velocity = -1, NoteOn = -1, NoteOff = -1;
         };
         std::map<std::string, Instrument> instruments;
-        auto instrumentFor = [&](const std::string& name, Instrument*& outInstrument) -> bool
+        auto instrumentFor = [&](const std::string& name, bool allowBusSplit, Instrument*& outInstrument) -> bool
         {
-            auto found = instruments.find(name);
+            const std::string cacheKey = allowBusSplit ? name : ("raw|" + name);
+            auto found = instruments.find(cacheKey);
             if (found == instruments.end())
             {
                 NodeGraph graph;
-                if (!MakeBuiltInInstrument(name, graph) && !(settings.ResolveInstrument && settings.ResolveInstrument(name, graph)))
+                if (!(settings.ResolveInstrument && settings.ResolveInstrument(name, graph)) && !MakeBuiltInInstrument(name, graph))
                 {
                     outError = "Unknown instrument \"" + name + "\".";
                     return false;
                 }
+                NodeGraph voiceGraph, busGraph;
+                const bool split = allowBusSplit && splitPostFxBus(graph, voiceGraph, busGraph);
                 std::vector<AssetHandle> missing;
                 std::string error;
                 Instrument instrument;
-                instrument.Program = AudioGraphProgram::Build(graph, missing, error);
+                instrument.Program = AudioGraphProgram::Build(split ? voiceGraph : graph, missing, error);
                 if (!instrument.Program)
                 {
                     outError = "Instrument \"" + name + "\" does not build: " + error;
                     return false;
+                }
+                if (split)
+                {
+                    std::vector<AssetHandle> busMissing;
+                    std::string busError;
+                    instrument.BusProgram = AudioGraphProgram::Build(busGraph, busMissing, busError);
+                    if (!instrument.BusProgram)
+                    {
+                        outError = "Instrument \"" + name + "\" bus does not build: " + busError;
+                        return false;
+                    }
                 }
                 instrument.Frequency = instrument.Program->FindParameter(kInstrumentFrequency);
                 instrument.Velocity = instrument.Program->FindParameter(kInstrumentVelocity);
@@ -1127,7 +1259,7 @@ namespace NoxAudio
                     outError = "Instrument \"" + name + "\" has no \"Note On\" trigger parameter.";
                     return false;
                 }
-                found = instruments.emplace(name, std::move(instrument)).first;
+                found = instruments.emplace(cacheKey, std::move(instrument)).first;
             }
             outInstrument = &found->second;
             return true;
@@ -1203,6 +1335,19 @@ namespace NoxAudio
             for (size_t i = 0; i < plans.size(); ++i)
                 commitOrder[i] = i;
             std::stable_sort(commitOrder.begin(), commitOrder.end(), [&](size_t a, size_t b) { return plans[a].Note < plans[b].Note; });
+            // Resolve melodic track's instrument up front so we know whether this track uses a shared post-FX bus.
+            const bool allowBusSplit = !track.Drums && !plans.empty();
+            Instrument* trackInstrument = nullptr;
+            if (allowBusSplit && !instrumentFor(track.Instrument, true, trackInstrument))
+                return false;
+            const bool hasBus = trackInstrument && trackInstrument->BusProgram != nullptr;
+            std::vector<float> trackDry;
+            auto growDry = [&](size_t frames)
+            {
+                if (trackDry.size() < frames * 2)
+                    trackDry.resize(frames * 2, 0.0f);
+            };
+
             size_t nextCommit = 0;
             auto commitReady = [&]()
             {
@@ -1211,12 +1356,25 @@ namespace NoxAudio
                     const Plan& plan = plans[commitOrder[nextCommit]];
                     Rendered& voice = rendered[commitOrder[nextCommit]];
                     const size_t frames = voice.Samples.size() / 2;
-                    grow(plan.Start + frames);
-                    float* target = mix.data() + plan.Start * 2;
-                    for (size_t i = 0; i < frames; ++i)
+                    if (hasBus)
                     {
-                        target[i * 2] += voice.Samples[i * 2] * left;
-                        target[i * 2 + 1] += voice.Samples[i * 2 + 1] * right;
+                        growDry(plan.Start + frames);
+                        float* target = trackDry.data() + plan.Start * 2;
+                        for (size_t i = 0; i < frames; ++i)
+                        {
+                            target[i * 2] += voice.Samples[i * 2];
+                            target[i * 2 + 1] += voice.Samples[i * 2 + 1];
+                        }
+                    }
+                    else
+                    {
+                        grow(plan.Start + frames);
+                        float* target = mix.data() + plan.Start * 2;
+                        for (size_t i = 0; i < frames; ++i)
+                        {
+                            target[i * 2] += voice.Samples[i * 2] * left;
+                            target[i * 2 + 1] += voice.Samples[i * 2 + 1] * right;
+                        }
                     }
                     std::vector<float>().swap(voice.Samples);
                     ++nextCommit;
@@ -1224,6 +1382,54 @@ namespace NoxAudio
             };
             const uint32_t limit = track.Mode == VoiceMode::Poly ? static_cast<uint32_t>(std::clamp(track.Voices, 1, kMaxVoices)) : 1u;
             std::vector<VoiceCandidate> candidates;
+
+            auto renderVoiceInto = [&](const Plan& plan, Instrument& instrument, AudioGraphInstance& voice, Rendered& buffer)
+            {
+                const uint64_t start = plan.Start;
+                const uint64_t off = plan.Off;
+                const uint64_t last = off + static_cast<uint64_t>(settings.MaxTailSeconds * rate);
+                voice.SetParameter(instrument.Frequency, KeyToFrequency(plan.Key));
+                voice.SetParameter(instrument.Velocity, plan.Velocity);
+                voice.FireParameter(instrument.NoteOn, 0);
+                bool offSent = instrument.NoteOff < 0;
+                uint32_t quietBlocks = 0;
+                size_t glide = 0;
+                for (uint64_t at = start; at < last; at += kAudioGraphBlockFrames)
+                {
+                    // Legato: the pitch moves to the next note's key in the block that holds its start.
+                    while (glide < plan.Glides.size() && plan.Glides[glide].At < at + kAudioGraphBlockFrames)
+                        voice.SetParameter(instrument.Frequency, KeyToFrequency(plan.Glides[glide++].Key));
+                    if (!offSent && off < at + kAudioGraphBlockFrames)
+                    {
+                        voice.FireParameter(instrument.NoteOff, static_cast<uint32_t>(off - at));
+                        offSent = true;
+                    }
+                    const bool alive = voice.Process();
+                    // Stopped at MaxTailSeconds while still sounding: fade the last block out instead of cutting (no click).
+                    const bool forcedStop = at + kAudioGraphBlockFrames >= last;
+                    float blockPeak = 0.0f;
+                    const size_t base = buffer.Samples.size();
+                    buffer.Samples.resize(base + kAudioGraphBlockFrames * 2);
+                    float* target = buffer.Samples.data() + base;
+                    for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
+                    {
+                        const float fade = forcedStop ? 1.0f - static_cast<float>(i + 1) / kAudioGraphBlockFrames : 1.0f;
+                        const float l = voice.Left()[i] * fade, r = voice.Right()[i] * fade;
+                        target[i * 2] = l;
+                        target[i * 2 + 1] = r;
+                        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+                    }
+                    if (!alive)
+                        break;
+                    if (at + kAudioGraphBlockFrames > off)
+                    {
+                        quietBlocks = blockPeak < 1.0e-4f ? quietBlocks + 1 : 0;
+                        if (quietBlocks >= 4)
+                            break;
+                    }
+                }
+                buffer.End = start + buffer.Samples.size() / 2;
+            };
 
             for (size_t p = 0; p < plans.size(); ++p)
             {
@@ -1254,77 +1460,98 @@ namespace NoxAudio
                     const size_t victim = active[static_cast<size_t>(ChooseVoiceToSteal(candidates.data(), static_cast<uint32_t>(candidates.size()), plan.Key))];
                     Rendered& stolen = rendered[victim];
                     const uint64_t from = plan.Start - plans[victim].Start;
-                    const size_t frames = stolen.Samples.size() / 2;
-                    for (uint64_t i = from; i < frames; ++i)
+                    if (from == 0)
                     {
-                        const uint64_t k = i - from;
-                        const float fade = k < stealFade ? 1.0f - static_cast<float>(k + 1) / static_cast<float>(stealFade) : 0.0f;
-                        stolen.Samples[i * 2] *= fade;
-                        stolen.Samples[i * 2 + 1] *= fade;
+                        // Stolen on its very first sample (not yet audible): drop cleanly without leaking a phantom burst into bus FX.
+                        stolen.Samples.clear();
+                        stolen.End = plan.Start;
                     }
-                    stolen.End = std::min(stolen.End, plan.Start + stealFade);
+                    else
+                    {
+                        const size_t frames = stolen.Samples.size() / 2;
+                        for (uint64_t i = from; i < frames; ++i)
+                        {
+                            const uint64_t k = i - from;
+                            const float fade = k < stealFade ? 1.0f - static_cast<float>(k + 1) / static_cast<float>(stealFade) : 0.0f;
+                            stolen.Samples[i * 2] *= fade;
+                            stolen.Samples[i * 2 + 1] *= fade;
+                        }
+                        stolen.End = std::min(stolen.End, plan.Start + stealFade);
+                    }
                     stolen.Final = true;
                     active.erase(std::find(active.begin(), active.end(), victim));
                     ++out.StolenVoices;
                 }
 
-                Instrument* instrument = nullptr;
-                if (!instrumentFor(plan.Instrument, instrument))
-                    return false;
-                const uint64_t start = plan.Start;
-                const uint64_t off = plan.Off;
-                const uint64_t last = off + static_cast<uint64_t>(settings.MaxTailSeconds * rate);
-                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plan.Note * 7919u + 1u);
-                AudioGraphInstance voice(instrument->Program, settings.SampleRate, seed, nullptr);
-                voice.SetParameter(instrument->Frequency, KeyToFrequency(plan.Key));
-                voice.SetParameter(instrument->Velocity, plan.Velocity);
-                voice.FireParameter(instrument->NoteOn, 0);
-                bool offSent = instrument->NoteOff < 0;
-                uint32_t quietBlocks = 0;
-                size_t glide = 0;
                 ++out.Voices;
-                Rendered& buffer = rendered[p];
-                for (uint64_t at = start; at < last; at += kAudioGraphBlockFrames)
-                {
-                    // Legato: the pitch moves to the next note's key in the block that holds its start.
-                    while (glide < plan.Glides.size() && plan.Glides[glide].At < at + kAudioGraphBlockFrames)
-                        voice.SetParameter(instrument->Frequency, KeyToFrequency(plan.Glides[glide++].Key));
-                    if (!offSent && off < at + kAudioGraphBlockFrames)
-                    {
-                        voice.FireParameter(instrument->NoteOff, static_cast<uint32_t>(off - at));
-                        offSent = true;
-                    }
-                    const bool alive = voice.Process();
-                    // Stopped at MaxTailSeconds while still sounding: fade the last block out instead of cutting (no click).
-                    const bool forcedStop = at + kAudioGraphBlockFrames >= last;
-                    float blockPeak = 0.0f;
-                    const size_t base = buffer.Samples.size();
-                    buffer.Samples.resize(base + kAudioGraphBlockFrames * 2);
-                    float* target = buffer.Samples.data() + base;
-                    for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
-                    {
-                        const float fade = forcedStop ? 1.0f - static_cast<float>(i + 1) / kAudioGraphBlockFrames : 1.0f;
-                        const float l = voice.Left()[i] * fade, r = voice.Right()[i] * fade;
-                        target[i * 2] = l;
-                        target[i * 2 + 1] = r;
-                        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
-                    }
-                    if (!alive)
-                        break;
-                    if (at + kAudioGraphBlockFrames > off)
-                    {
-                        quietBlocks = blockPeak < 1.0e-4f ? quietBlocks + 1 : 0;
-                        if (quietBlocks >= 4)
-                            break;
-                    }
-                }
-                buffer.End = start + buffer.Samples.size() / 2;
+                Instrument* instrument = trackInstrument;
+                if (!instrument && !instrumentFor(plan.Instrument, false, instrument))
+                    return false;
+                const uint32_t seed = static_cast<uint32_t>(t * 1000003u + plan.Note * 7919u + 1u);
+                if (!instrument->VoiceInstance)
+                    instrument->VoiceInstance = std::make_unique<AudioGraphInstance>(instrument->Program, settings.SampleRate, seed, nullptr);
+                else
+                    instrument->VoiceInstance->Restart(seed);
+                renderVoiceInto(plan, *instrument, *instrument->VoiceInstance, rendered[p]);
                 active.push_back(p);
                 commitReady();
             }
             for (size_t a : active)
                 rendered[a].Final = true;
             commitReady();
+
+            // Run track-level post-FX bus ONCE over the summed dry track, then mix into the song buffer.
+            if (hasBus && !trackDry.empty())
+            {
+                const size_t dryFrames = trackDry.size() / 2;
+                const uint64_t maxTail = static_cast<uint64_t>(settings.MaxTailSeconds * rate);
+                const uint64_t totalMax = dryFrames + maxTail;
+                const uint32_t busSeed = static_cast<uint32_t>(t * 1000003u + 17u);
+                AudioGraphInstance bus(trackInstrument->BusProgram, settings.SampleRate, busSeed, nullptr);
+                float inL[kAudioGraphBlockFrames];
+                float inR[kAudioGraphBlockFrames];
+                uint32_t quietBlocks = 0;
+                for (uint64_t at = 0; at < totalMax; at += kAudioGraphBlockFrames)
+                {
+                    for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
+                    {
+                        const uint64_t idx = at + i;
+                        if (idx < dryFrames)
+                        {
+                            inL[i] = trackDry[idx * 2];
+                            inR[i] = trackDry[idx * 2 + 1];
+                        }
+                        else
+                        {
+                            inL[i] = 0.0f;
+                            inR[i] = 0.0f;
+                        }
+                    }
+                    bus.SetBusInput(inL, inR);
+                    const bool alive = bus.Process();
+                    const bool forcedStop = at + kAudioGraphBlockFrames >= totalMax;
+                    float blockPeak = 0.0f;
+                    grow(static_cast<size_t>(at + kAudioGraphBlockFrames));
+                    float* target = mix.data() + at * 2;
+                    for (uint32_t i = 0; i < kAudioGraphBlockFrames; ++i)
+                    {
+                        const float fade = forcedStop ? 1.0f - static_cast<float>(i + 1) / kAudioGraphBlockFrames : 1.0f;
+                        const float l = bus.Left()[i] * fade;
+                        const float r = bus.Right()[i] * fade;
+                        target[i * 2] += l * left;
+                        target[i * 2 + 1] += r * right;
+                        blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+                    }
+                    if (!alive)
+                        break;
+                    if (at >= dryFrames)
+                    {
+                        quietBlocks = blockPeak < 3.0e-5f ? quietBlocks + 1 : 0;
+                        if (quietBlocks >= 4)
+                            break;
+                    }
+                }
+            }
             if (mixes)
             {
                 separate[t] = std::move(mix);

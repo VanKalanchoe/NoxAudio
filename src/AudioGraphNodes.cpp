@@ -177,25 +177,75 @@ namespace NoxAudio
                             left[n] = right[n] = 0.0f;
                         return;
                     }
-                    // The frame after it: the loop's start across the wrap (held where that is a stream not read yet), silence at the end.
-                    float l1 = 0.0f, r1 = 0.0f;
-                    int64_t next = Frame + 1;
-                    if (end > 0 && next >= end)
+                    // Smooth 4-point interpolation for decoded pitch-shifted clips (Cubic B-spline when pitched down eliminates
+                    // piecewise-linear high-frequency aliasing/static; Catmull-Rom when pitched up preserves crisp transients).
+                    const float t = static_cast<float>(Fraction);
+                    if (Clip->IsDecoded() && (std::fabs(rate - 1.0f) > 1e-6f || t > 1e-6f))
                     {
-                        if (looping)
+                        auto wrapIdx = [&](int64_t k) -> int64_t
                         {
-                            next = LoopStart;
-                            if (Streamed() && next >= PrimeFrames())
-                                l1 = l0, r1 = r0;
-                            else
-                                Get(next, l1, r1);
+                            if (looping)
+                            {
+                                const int64_t llen = LoopEnd - LoopStart;
+                                if (k >= end)
+                                    return LoopStart + (k - end) % llen;
+                                if (k < LoopStart && Frame >= LoopStart)
+                                    return LoopEnd - 1 - (LoopStart - 1 - k) % llen;
+                            }
+                            return std::clamp<int64_t>(k, 0, std::max<int64_t>(clipFrames - 1, 0));
+                        };
+                        float lm1 = 0.0f, rm1 = 0.0f, l1 = 0.0f, r1 = 0.0f, l2 = 0.0f, r2 = 0.0f;
+                        const int64_t im1 = wrapIdx(Frame - 1);
+                        const int64_t i1 = (!looping && Frame + 1 >= end) ? -1 : wrapIdx(Frame + 1);
+                        const int64_t i2 = (!looping && Frame + 2 >= end) ? -1 : wrapIdx(Frame + 2);
+                        Get(im1, lm1, rm1);
+                        if (i1 >= 0) Get(i1, l1, r1);
+                        if (i2 >= 0) Get(i2, l2, r2);
+                        const float t2 = t * t;
+                        const float t3 = t2 * t;
+                        if (rate < 1.0f)
+                        {
+                            // C2-continuous Cubic B-spline (smooth Gaussian-like low-pass response: zero slope corners / static).
+                            const float omt = 1.0f - t;
+                            const float w0 = (omt * omt * omt) * (1.0f / 6.0f);
+                            const float w1 = (3.0f * t3 - 6.0f * t2 + 4.0f) * (1.0f / 6.0f);
+                            const float w2 = (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * (1.0f / 6.0f);
+                            const float w3 = t3 * (1.0f / 6.0f);
+                            left[n] = lm1 * w0 + l0 * w1 + l1 * w2 + l2 * w3;
+                            right[n] = rm1 * w0 + r0 * w1 + r1 * w2 + r2 * w3;
+                        }
+                        else
+                        {
+                            // Catmull-Rom cubic interpolation for crisp upward pitch shifting.
+                            const float w0 = -0.5f * t3 + t2 - 0.5f * t;
+                            const float w1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+                            const float w2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+                            const float w3 = 0.5f * t3 - 0.5f * t2;
+                            left[n] = lm1 * w0 + l0 * w1 + l1 * w2 + l2 * w3;
+                            right[n] = rm1 * w0 + r0 * w1 + r1 * w2 + r2 * w3;
                         }
                     }
-                    else if (!Get(next, l1, r1))
-                        l1 = l0, r1 = r0;
-                    const float t = static_cast<float>(Fraction);
-                    left[n] = l0 + (l1 - l0) * t;
-                    right[n] = r0 + (r1 - r0) * t;
+                    else
+                    {
+                        // Unity rate or streamed clip: linear across the wrap (bit-exact at t == 0).
+                        float l1 = 0.0f, r1 = 0.0f;
+                        int64_t next = Frame + 1;
+                        if (end > 0 && next >= end)
+                        {
+                            if (looping)
+                            {
+                                next = LoopStart;
+                                if (Streamed() && next >= PrimeFrames())
+                                    l1 = l0, r1 = r0;
+                                else
+                                    Get(next, l1, r1);
+                            }
+                        }
+                        else if (!Get(next, l1, r1))
+                            l1 = l0, r1 = r0;
+                        left[n] = l0 + (l1 - l0) * t;
+                        right[n] = r0 + (r1 - r0) * t;
+                    }
 
                     Fraction += rate;
                     const double whole = std::floor(Fraction);
@@ -1634,6 +1684,24 @@ namespace NoxAudio
             }
         };
 
+        struct BusInput : NoInit
+        {
+            using State = NoState;
+            static void Process(AudioNodeRun& run, State&)
+            {
+                const float* left = run.BusInLeft();
+                const float* right = run.BusInRight();
+                if (left)
+                    std::memcpy(run.AudioOut(0), left, sizeof(float) * N);
+                else
+                    std::fill(run.AudioOut(0), run.AudioOut(0) + N, 0.0f);
+                if (right)
+                    std::memcpy(run.AudioOut(1), right, sizeof(float) * N);
+                else
+                    std::fill(run.AudioOut(1), run.AudioOut(1) + N, 0.0f);
+            }
+        };
+
         // ---- Filters ---------------------------------------------------------------------------------------------------------
 
         // Low pass / high pass / band pass / notch / peak / shelves (RBJ cookbook).
@@ -1705,6 +1773,15 @@ namespace NoxAudio
             }
         };
 
+        static inline float FastTanh(float x)
+        {
+            if (x <= -4.97f) return -1.0f;
+            if (x >=  4.97f) return  1.0f;
+            const float x2 = x * x;
+            return x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2))) /
+                       (135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f)));
+        }
+
         // A synth's 4-pole resonant low pass (Moog-style): Vadim Zavalishin's zero-delay-feedback ladder, its input driven through tanh.
         // Resonance 1 self-oscillates.
         struct LadderFilter
@@ -1732,7 +1809,7 @@ namespace NoxAudio
                     for (uint32_t n = start; n < start + kCoefficientStep; ++n)
                     {
                         // The output solved for at once (y4 = G^4 u + S, u = x - k y4), then the stages run with it.
-                        const float x = std::tanh(in[n] * drive);
+                        const float x = FastTanh(in[n] * drive);
                         const float sum = (G3 * state.S[0] + G2 * state.S[1] + G * state.S[2] + state.S[3]) / (1.0f + g);
                         const float y4 = (G4 * x + sum) / (1.0f + k * G4);
                         float u = x - k * y4;
@@ -1938,7 +2015,7 @@ namespace NoxAudio
         // Sources.
         {
             NodeTypeDesc desc = Desc("Wave Player", "Sources",
-                { T("Play"), T("Stop"), F("Start Time", 0.0f), F("Pitch Shift", 0.0f, -24.0f, 24.0f), B("Loop", false), F("Loop Start", 0.0f), F("Loop Duration", -1.0f) },
+                { T("Play"), T("Stop"), F("Start Time", 0.0f), F("Pitch Shift", 0.0f, -60.0f, 48.0f), B("Loop", false), F("Loop Start", 0.0f), F("Loop Duration", -1.0f) },
                 { { "Out Left", "Audio" }, { "Out Right", "Audio" }, { "On Play", "Trigger" }, { "On Finished", "Trigger" }, { "On Looped", "Trigger" }, { "Position", "Float" } });
             ClipProperty(desc, "Clip");
             Register<WavePlayer>(std::move(desc));
@@ -2168,6 +2245,7 @@ namespace NoxAudio
         }
         Register<MonoToStereo>(Desc("Mono To Stereo", "Mixing", { A("In") }, stereoOut));
         Register<StereoToMono>(Desc("Stereo To Mono", "Mixing", { A("In Left"), A("In Right") }, monoOut));
+        Register<BusInput>(Desc("Bus Input", "Mixing", {}, stereoOut));
 
         // Filters.
         {

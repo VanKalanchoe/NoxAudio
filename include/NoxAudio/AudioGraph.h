@@ -139,6 +139,8 @@ namespace NoxAudio
         float SampleRate() const;
         float VoicePitch() const;
         bool IsFirstBlock() const;
+        const float* BusInLeft() const;
+        const float* BusInRight() const;
         float Parameter(int32_t index) const;
         const AudioTriggers& ParameterTrigger(int32_t index) const;
         uint32_t VariableCount() const { return m_VariableCount; }
@@ -248,6 +250,7 @@ namespace NoxAudio
         void FireParameter(int32_t index, uint32_t frame = 0);
         void SetConstant(uint32_t slot, float value) { if (slot < m_Values.size()) m_Values[slot] = value; }
         void SetVoicePitch(float pitch) { m_VoicePitch = pitch; }
+        void SetBusInput(const float* left, const float* right) { m_BusInLeft = left; m_BusInRight = right; }
         // Starts the instance again as a new one with this seed (parameters back to their defaults, every node's state as new),
         // reusing its memory: an Instrument node's pooled voices start notes this way on the mixer thread. Clip players get the
         // streams they had back (nothing new to fill). Nothing is allocated unless a node has no Restart hook and allocates in its
@@ -272,6 +275,8 @@ namespace NoxAudio
         std::shared_ptr<const AudioGraphProgram> m_Program;
         float m_SampleRate = 48000.0f;
         float m_VoicePitch = 1.0f;
+        const float* m_BusInLeft = nullptr;
+        const float* m_BusInRight = nullptr;
         bool m_FirstBlock = true;
         bool m_Finished = false;
         uint32_t m_FinishFrame = kAudioGraphBlockFrames;
@@ -292,6 +297,8 @@ namespace NoxAudio
         void InitNodes(uint32_t seed, bool restart);
     };
 
+    inline const float* AudioNodeRun::BusInLeft() const { return m_Instance->m_BusInLeft; }
+    inline const float* AudioNodeRun::BusInRight() const { return m_Instance->m_BusInRight; }
     inline const float* AudioNodeRun::Audio(uint32_t input) const { return m_Instance->AudioSlot(m_Inputs[input]); }
     inline float AudioNodeRun::Float(uint32_t input) const { return m_Instance->ValueSlot(m_Inputs[input]); }
     inline int32_t AudioNodeRun::Int(uint32_t input) const { return static_cast<int32_t>(m_Instance->ValueSlot(m_Inputs[input])); }
