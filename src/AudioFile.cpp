@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 
 #include "NoxAudio/Music.h"
 
@@ -416,5 +417,37 @@ namespace NoxAudio
             return WriteWav16(path, interleaved, channels, sampleRate, outError);
         outError = "Sound files are written as .wav or .flac, not '" + extension + "'.";
         return false;
+    }
+
+    bool WriteAudioFileIfChanged(const std::filesystem::path& path, const std::vector<float>& interleaved, uint32_t channels, uint32_t sampleRate, bool& outChanged,
+                                 std::string& outError)
+    {
+        outChanged = false;
+        std::filesystem::path fresh = path;
+        fresh.replace_extension(".new");
+        fresh += path.extension();
+        if (!WriteAudioFile(fresh, interleaved, channels, sampleRate, outError))
+            return false;
+        auto bytes = [](const std::filesystem::path& file)
+        {
+            std::ifstream in(file, std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        };
+        std::error_code code;
+        if (std::filesystem::exists(path, code) && bytes(path) == bytes(fresh))
+        {
+            std::filesystem::remove(fresh, code);
+            return true;
+        }
+        std::filesystem::rename(fresh, path, code);
+        if (code)
+        {
+            const std::u8string name = path.filename().u8string();
+            outError = std::string(name.begin(), name.end()) + " cannot be replaced (" + code.message() + ")";
+            std::filesystem::remove(fresh, code);
+            return false;
+        }
+        outChanged = true;
+        return true;
     }
 }

@@ -105,33 +105,14 @@ namespace
     // Written only when it is another sound than the one there: a rebuild leaves the files (and the version control) alone.
     bool Write(const fs::path& path, const std::vector<float>& samples, uint32_t channels, uint32_t rate, int& written)
     {
-        fs::path fresh = path;
-        fresh.replace_extension(".new" + path.extension().string());
+        bool changed = false;
         std::string error;
-        if (!WriteAudioFile(fresh, samples, channels, rate, error))
+        if (!WriteAudioFileIfChanged(path, samples, channels, rate, changed, error))
         {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return false;
         }
-        auto bytes = [](const fs::path& file)
-        {
-            std::ifstream in(file, std::ios::binary);
-            return std::vector<char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        };
-        std::error_code code;
-        if (fs::exists(path, code) && bytes(path) == bytes(fresh))
-        {
-            fs::remove(fresh, code);
-            return true;
-        }
-        fs::rename(fresh, path, code);
-        if (code)
-        {
-            std::fprintf(stderr, "error: %s cannot be replaced (%s)\n", path.string().c_str(), code.message().c_str());
-            fs::remove(fresh, code);
-            return false;
-        }
-        ++written;
+        written += changed;
         return true;
     }
 
@@ -208,13 +189,19 @@ namespace
             for (const std::string& warning : result.Warnings)
                 std::printf("    %s\n", warning.c_str());
             ++rendered;
-            if (result.Stems.empty())
-                failed += !Write(folder / (name + ".flac"), result.Interleaved, 2, arguments.Rate, written);
+            const std::u8string utf8 = file.stem().u8string();
+            std::vector<fs::path> songFiles;
+            int changed = 0;
+            if (!WriteSongFiles(result, folder, std::string(utf8.begin(), utf8.end()), ".flac", arguments.Rate, songFiles, changed, error))
+            {
+                std::fprintf(stderr, "error: %s\n", error.c_str());
+                ++failed;
+            }
+            written += changed;
             for (const MusicRenderResult::Stem& stem : result.Stems)
             {
                 const std::string stemName = stem.Name.empty() ? name : name + "." + stem.Name;
                 Print("  " + stemName, stem.Interleaved, 2, arguments.Rate, 0.0f, false);
-                failed += !Write(folder / (stemName + ".flac"), stem.Interleaved, 2, arguments.Rate, written);
             }
         }
         std::printf("%d rendered, %d files written, %d failed, %.1f s\n", rendered, written, failed,

@@ -56,6 +56,11 @@ namespace NoxAudio
     std::string SongText(const MusicSong& song, const std::string& original, std::vector<std::string>* outWrittenOut = nullptr);
     bool SaveSong(const MusicSong& song, const std::filesystem::path& path, std::string& outError);
 
+    // A rendered song as the files a game plays: <folder>/<name><extension> (".flac" or ".wav"), or for a song with layers that for
+    // its base and <name>.<layer><extension> for each of the others. `outFiles`: all of them; `outChanged`: how many are new or different.
+    bool WriteSongFiles(const MusicRenderResult& rendered, const std::filesystem::path& folder, const std::string& name, const std::string& extension,
+                        uint32_t sampleRate, std::vector<std::filesystem::path>& outFiles, int& outChanged, std::string& outError);
+
     // "kick", "hat" ... -> the General MIDI drum key; -1: no such drum.
     int32_t DrumKeyFromName(const std::string& name);
 }

@@ -14,6 +14,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "NoxAudio/AudioFile.h"
 #include "NoxAudio/InstrumentLibrary.h"
 
 namespace NoxAudio
@@ -1229,6 +1230,30 @@ namespace NoxAudio
             outError = "Cannot write " + path.string();
             return false;
         }
+        return true;
+    }
+
+    bool WriteSongFiles(const MusicRenderResult& rendered, const std::filesystem::path& folder, const std::string& name, const std::string& extension,
+                        uint32_t sampleRate, std::vector<std::filesystem::path>& outFiles, int& outChanged, std::string& outError)
+    {
+        outFiles.clear();
+        outChanged = 0;
+        auto write = [&](const std::string& file, const std::vector<float>& samples)
+        {
+            const std::string whole = file + extension;
+            const std::filesystem::path path = folder / std::filesystem::path(std::u8string(whole.begin(), whole.end()));
+            bool changed = false;
+            if (!WriteAudioFileIfChanged(path, samples, 2, sampleRate, changed, outError))
+                return false;
+            outFiles.push_back(path);
+            outChanged += changed;
+            return true;
+        };
+        if (rendered.Stems.empty())
+            return write(name, rendered.Interleaved);
+        for (const MusicRenderResult::Stem& stem : rendered.Stems)
+            if (!write(stem.Name.empty() ? name : name + "." + stem.Name, stem.Interleaved))
+                return false;
         return true;
     }
 }

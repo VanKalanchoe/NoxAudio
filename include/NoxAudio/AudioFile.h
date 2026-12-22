@@ -18,4 +18,9 @@ namespace NoxAudio
     // By the path's extension: .wav (WriteWav16, Music.h) or .flac.
     bool WriteAudioFile(const std::filesystem::path& path, const std::vector<float>& interleaved, uint32_t channels, uint32_t sampleRate,
                         std::string& outError);
+
+    // WriteAudioFile, but the file there stays untouched when it already has the same bytes (outChanged false), and is replaced in one
+    // step when not.
+    bool WriteAudioFileIfChanged(const std::filesystem::path& path, const std::vector<float>& interleaved, uint32_t channels, uint32_t sampleRate,
+                                 bool& outChanged, std::string& outError);
 }

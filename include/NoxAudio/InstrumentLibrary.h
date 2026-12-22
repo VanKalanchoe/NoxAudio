@@ -28,6 +28,8 @@ namespace NoxAudio
         float Min = 0.0f;
         float Max = 1.0f;
         float Default = 0.0f;
+        bool Logarithmic = false; // (a frequency: a dial turns it by octaves)
+        std::vector<std::string> Options; // a choice: the value is an index
     };
 
     struct InstrumentInfo

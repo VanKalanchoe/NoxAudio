@@ -2028,7 +2028,10 @@ namespace NoxAudio
                     if (ends("Attack") || ends("Decay") || ends("Decay 2") || ends("Release") || ends("Delay") || ends("Glide") || input == "Damping")
                         dial.Unit = "s";
                     else if (input == "Cutoff" || ends("Rate"))
+                    {
                         dial.Unit = "Hz";
+                        dial.Logarithmic = input == "Cutoff";
+                    }
                     else if (input == "Detune" || input == "Vibrato Depth")
                         dial.Unit = "ct";
                     else if (input == "Tune")
