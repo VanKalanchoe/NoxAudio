@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "AudioLogInternal.h"
 #include "NoxAudio/AudioHooks.h"
@@ -21,6 +22,8 @@ namespace NoxAudio
         constexpr double kRebaseCells = 0.75;
         constexpr int32_t kOcclusionSamples = 16;
         constexpr int32_t kTransmissionRays = 3;
+        constexpr double kNarrowMeters = 1.0;
+        constexpr std::chrono::milliseconds kSettleTime{ 500 };
         constexpr int32_t kMaxRays = 16384;
         constexpr int32_t kDiffuseSamples = 32;
 
@@ -33,6 +36,7 @@ namespace NoxAudio
             bool Reading = false;
             bool Failed = false;
             uint64_t Triangles = 0;
+            glm::vec3 Size{ 0.0f }; // its box, in the mesh's own units
         };
 
         struct PlacedInstance
@@ -41,14 +45,15 @@ namespace NoxAudio
             glm::dmat4 World{ 1.0 };
             IPLInstancedMesh Direct = nullptr;
             IPLInstancedMesh Reflect = nullptr;
+            std::chrono::steady_clock::time_point MovedAt{};
             bool ReflectMoved = false;
-            bool Removed = false;
         };
 
         struct State
         {
             IPLContext Context = nullptr;
             IPLHRTF Hrtf = nullptr;
+            IPLEmbreeDevice Embree = nullptr; // null: not on this processor, Steam Audio's own ray tracer instead
             IPLScene Scene = nullptr;
             IPLSimulator Simulator = nullptr;
             IPLScene ReflectScene = nullptr;
@@ -60,6 +65,7 @@ namespace NoxAudio
             glm::quat ListenerOrientation{ 1.0f, 0.0f, 0.0f, 0.0f };
             std::unordered_map<std::string, SubScene> Meshes;
             std::unordered_map<uint64_t, PlacedInstance> Instances;
+            std::unordered_set<uint64_t> Unsettled; // narrow ones that moved a moment ago: not in the scenes (Counts)
             bool SceneDirty = false;
             bool SimulatorDirty = false;
             bool ReflectDirty = false;
@@ -155,13 +161,25 @@ namespace NoxAudio
             return space;
         }
 
+        // Embree keeps the placed meshes in a tree. Steam Audio's own ray tracer tests every ray against each of them, one after the
+        // other: a few hundred moving meshes and a dozen sounds were 10 ms of every frame on the game thread. A scene and the scenes
+        // placed in it have to be of the same type.
+        IPLSceneType SceneType(const State& state) { return state.Embree ? IPL_SCENETYPE_EMBREE : IPL_SCENETYPE_DEFAULT; }
+
+        IPLSceneSettings SceneSettings(const State& state)
+        {
+            IPLSceneSettings settings{};
+            settings.type = SceneType(state);
+            settings.embreeDevice = state.Embree;
+            return settings;
+        }
+
         bool BuildSubScene(State& state, SubScene& sub, const AcousticMesh& mesh)
         {
             const size_t triangles = mesh.Indices.size() / 3;
             if (triangles == 0 || mesh.Vertices.empty())
                 return false;
-            IPLSceneSettings sceneSettings{};
-            sceneSettings.type = IPL_SCENETYPE_DEFAULT;
+            IPLSceneSettings sceneSettings = SceneSettings(state);
             if (iplSceneCreate(state.Context, &sceneSettings, &sub.Scene) != IPL_STATUS_SUCCESS)
                 return false;
             std::vector<IPLVector3> vertices(mesh.Vertices.size());
@@ -206,6 +224,13 @@ namespace NoxAudio
             iplStaticMeshAdd(sub.Mesh, sub.Scene);
             iplSceneCommit(sub.Scene);
             sub.Triangles = triangles;
+            glm::vec3 low(mesh.Vertices.front().x, mesh.Vertices.front().y, mesh.Vertices.front().z), high = low;
+            for (const auto& vertex : mesh.Vertices)
+            {
+                low = glm::min(low, glm::vec3(vertex.x, vertex.y, vertex.z));
+                high = glm::max(high, glm::vec3(vertex.x, vertex.y, vertex.z));
+            }
+            sub.Size = high - low;
             return true;
         }
 
@@ -237,53 +262,82 @@ namespace NoxAudio
             iplInstancedMeshRelease(&mesh);
         }
 
-        void PlaceDirect(State& state, PlacedInstance& instance)
+        // Sound bends around what is narrower than its waves (1 m is 340 Hz): a creature, a projectile, a thrown crate shadows next to
+        // nothing, but hundreds of them moving, spawned and destroyed rebuild the scenes every frame. So a narrow thing counts only
+        // while it stands still (a wall may be built of many small bricks); anything wider counts always.
+        bool Counts(const PlacedInstance& instance, const SubScene& sub)
         {
-            if (instance.Direct || instance.Removed)
+            const glm::dmat3 axes(instance.World);
+            const glm::dvec3 size = glm::dvec3(glm::length(axes[0]), glm::length(axes[1]), glm::length(axes[2])) * glm::dvec3(sub.Size) *
+                                    static_cast<double>(WorldUnits::ToMeters(1.0f));
+            const double width = size.x + size.y + size.z - std::max({ size.x, size.y, size.z }) - std::min({ size.x, size.y, size.z });
+            return width >= kNarrowMeters || std::chrono::steady_clock::now() - instance.MovedAt >= kSettleTime;
+        }
+
+        void PlaceDirect(State& state, uint64_t key, PlacedInstance& instance)
+        {
+            if (instance.Direct)
                 return;
             const auto found = state.Meshes.find(instance.MeshKey);
             if (found == state.Meshes.end() || !found->second.Scene)
                 return;
+            if (!Counts(instance, found->second))
+            {
+                state.Unsettled.insert(key);
+                return;
+            }
             instance.Direct = CreateInstanced(state, state.Scene, found->second.Scene, instance.World);
             state.SceneDirty = true;
             state.ReflectDirty = true;
+        }
+
+        // Out of both scenes: the reflections' one is only touched while its thread rests (SyncReflectScene).
+        void TakeOut(State& state, PlacedInstance& instance)
+        {
+            if (instance.Direct)
+            {
+                RemoveInstanced(state.Scene, instance.Direct);
+                state.SceneDirty = true;
+            }
+            if (instance.Reflect)
+            {
+                state.RetiredReflect.push_back(instance.Reflect);
+                instance.Reflect = nullptr;
+                state.ReflectDirty = true;
+            }
         }
 
         void PlaceInstance(State& state, uint64_t key, const std::string& meshKey, const glm::dmat4& world)
         {
             auto [entry, added] = state.Instances.try_emplace(key);
             PlacedInstance& instance = entry->second;
-            if (!added && instance.MeshKey == meshKey && !instance.Removed)
+            if (!added && instance.MeshKey == meshKey)
             {
                 if (instance.World == world)
                     return;
                 instance.World = world;
-                if (instance.Direct)
+                instance.MovedAt = std::chrono::steady_clock::now();
+                if (!instance.Direct)
+                    return; // (its mesh is still read, or it is among the unsettled: placed by UpdateScene)
+                if (const auto found = state.Meshes.find(meshKey); found != state.Meshes.end() && !Counts(instance, found->second))
                 {
-                    iplInstancedMeshUpdateTransform(instance.Direct, state.Scene, AcousticTransform(state, world));
-                    state.SceneDirty = true;
+                    TakeOut(state, instance);
+                    state.Unsettled.insert(key);
+                    return;
                 }
+                iplInstancedMeshUpdateTransform(instance.Direct, state.Scene, AcousticTransform(state, world));
+                state.SceneDirty = true;
                 instance.ReflectMoved = true;
                 state.ReflectDirty = true;
                 return;
             }
-            if (!added && instance.MeshKey != meshKey)
-            {
-                RemoveInstanced(state.Scene, instance.Direct);
-                state.SceneDirty = true;
-                if (instance.Reflect)
-                {
-                    state.RetiredReflect.push_back(instance.Reflect);
-                    instance.Reflect = nullptr;
-                }
-            }
-            PlacedInstance& placed = state.Instances[key];
-            placed.MeshKey = meshKey;
-            placed.World = world;
-            placed.Removed = false;
-            placed.ReflectMoved = true;
-            state.ReflectDirty = true;
-            PlaceDirect(state, placed);
+            if (!added)
+                TakeOut(state, instance);
+            instance.MeshKey = meshKey;
+            instance.World = world;
+            instance.MovedAt = std::chrono::steady_clock::now();
+            instance.ReflectMoved = false;
+            PlaceDirect(state, key, instance);
         }
 
         void SyncReflectScene(State& state)
@@ -293,23 +347,13 @@ namespace NoxAudio
             for (IPLInstancedMesh& mesh : state.RetiredReflect)
                 RemoveInstanced(state.ReflectScene, mesh);
             state.RetiredReflect.clear();
-            for (auto it = state.Instances.begin(); it != state.Instances.end();)
+            for (auto& [key, instance] : state.Instances)
             {
-                PlacedInstance& instance = it->second;
-                if (instance.Removed)
+                if (!instance.Direct)
+                    continue;
+                if (!instance.Reflect)
                 {
-                    RemoveInstanced(state.ReflectScene, instance.Reflect);
-                    if (!instance.Direct)
-                    {
-                        it = state.Instances.erase(it);
-                        continue;
-                    }
-                }
-                else if (!instance.Reflect)
-                {
-                    const auto found = state.Meshes.find(instance.MeshKey);
-                    if (found != state.Meshes.end() && found->second.Scene)
-                        instance.Reflect = CreateInstanced(state, state.ReflectScene, found->second.Scene, instance.World);
+                    instance.Reflect = CreateInstanced(state, state.ReflectScene, state.Meshes.at(instance.MeshKey).Scene, instance.World);
                     instance.ReflectMoved = false;
                 }
                 else if (instance.ReflectMoved)
@@ -317,7 +361,6 @@ namespace NoxAudio
                     iplInstancedMeshUpdateTransform(instance.Reflect, state.ReflectScene, AcousticTransform(state, instance.World));
                     instance.ReflectMoved = false;
                 }
-                ++it;
             }
             iplSceneCommit(state.ReflectScene);
             iplSimulatorCommit(state.ReflectSimulator);
@@ -469,11 +512,16 @@ namespace NoxAudio
             iplContextRelease(&state->Context);
             return false;
         }
-        IPLSceneSettings sceneSettings{};
-        sceneSettings.type = IPL_SCENETYPE_DEFAULT;
+        IPLEmbreeDeviceSettings embreeSettings{};
+        if (iplEmbreeDeviceCreate(state->Context, &embreeSettings, &state->Embree) != IPL_STATUS_SUCCESS)
+        {
+            state->Embree = nullptr;
+            NOXAUDIO_WARN("Steam Audio: Embree is not available -- sounds are traced with the slower built-in ray tracer");
+        }
+        IPLSceneSettings sceneSettings = SceneSettings(*state);
         IPLSimulationSettings direct{};
         direct.flags = IPL_SIMULATIONFLAGS_DIRECT;
-        direct.sceneType = IPL_SCENETYPE_DEFAULT;
+        direct.sceneType = SceneType(*state);
         direct.reflectionType = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
         direct.maxNumOcclusionSamples = kOcclusionSamples;
         direct.maxNumSources = 128;
@@ -500,6 +548,7 @@ namespace NoxAudio
             if (state->ReflectScene) iplSceneRelease(&state->ReflectScene);
             if (state->Simulator) iplSimulatorRelease(&state->Simulator);
             if (state->Scene) iplSceneRelease(&state->Scene);
+            if (state->Embree) iplEmbreeDeviceRelease(&state->Embree);
             iplHRTFRelease(&state->Hrtf);
             iplContextRelease(&state->Context);
             return false;
@@ -521,8 +570,8 @@ namespace NoxAudio
         iplSimulatorCommit(state->ReflectSimulator);
         state->ReflectThread = std::thread(ReflectionThread, state.get());
         s_State = state.release();
-        NOXAUDIO_INFO("Steam Audio {}.{}.{}: HRTF, occlusion, transmission, reflections, baked reverb and pathing on",
-                      STEAMAUDIO_VERSION_MAJOR, STEAMAUDIO_VERSION_MINOR, STEAMAUDIO_VERSION_PATCH);
+        NOXAUDIO_INFO("Steam Audio {}.{}.{}: HRTF, occlusion, transmission, reflections, baked reverb and pathing on ({})",
+                      STEAMAUDIO_VERSION_MAJOR, STEAMAUDIO_VERSION_MINOR, STEAMAUDIO_VERSION_PATCH, s_State->Embree ? "Embree" : "built-in ray tracer");
         return true;
     }
 
@@ -562,6 +611,8 @@ namespace NoxAudio
         iplSceneRelease(&state.ReflectScene);
         iplSimulatorRelease(&state.Simulator);
         iplSceneRelease(&state.Scene);
+        if (state.Embree)
+            iplEmbreeDeviceRelease(&state.Embree);
         iplHRTFRelease(&state.Hrtf);
         iplContextRelease(&state.Context);
         delete s_State;
@@ -609,12 +660,11 @@ namespace NoxAudio
             return;
         State& state = *s_State;
         const auto found = state.Instances.find(key);
-        if (found == state.Instances.end() || found->second.Removed)
+        if (found == state.Instances.end())
             return;
-        RemoveInstanced(state.Scene, found->second.Direct);
-        state.SceneDirty = true;
-        found->second.Removed = true;
-        state.ReflectDirty = true;
+        TakeOut(state, found->second);
+        state.Unsettled.erase(key);
+        state.Instances.erase(found);
     }
 
     void SpatialAudio::ClearInstances()
@@ -630,6 +680,7 @@ namespace NoxAudio
             RemoveInstanced(state.ReflectScene, instance.Reflect);
         }
         state.Instances.clear();
+        state.Unsettled.clear();
         for (IPLInstancedMesh& mesh : state.RetiredReflect)
             RemoveInstanced(state.ReflectScene, mesh);
         state.RetiredReflect.clear();
@@ -672,7 +723,19 @@ namespace NoxAudio
         }
         if (built)
             for (auto& [key, instance] : state.Instances)
-                PlaceDirect(state, instance);
+                PlaceDirect(state, key, instance);
+        for (auto it = state.Unsettled.begin(); it != state.Unsettled.end();)
+        {
+            PlacedInstance& instance = state.Instances.at(*it);
+            const auto mesh = state.Meshes.find(instance.MeshKey);
+            if (mesh == state.Meshes.end() || !mesh->second.Scene || !Counts(instance, mesh->second))
+            {
+                ++it;
+                continue;
+            }
+            PlaceDirect(state, *it, instance);
+            it = state.Unsettled.erase(it);
+        }
 
         const glm::dvec3 desired = DesiredOrigin(state, listener);
         if (desired != state.Origin && Idle(state))

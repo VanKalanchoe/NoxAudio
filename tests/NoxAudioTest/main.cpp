@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <glm/gtc/matrix_transform.hpp>
 
 using namespace NoxAudio;
 
@@ -330,6 +331,72 @@ namespace
         auto occludedOut = SpatialAudio::GetSourceOutputs(src);
         CHECK(occludedOut.Occlusion < 0.2f);
         CHECK(SpatialAudio::GetSceneStats().Instances == 1);
+
+        // A swarm: 400 crates 1.2 m wide, all moving every frame, 16 sounds. The wall goes on blocking, moved aside it no
+        // longer does, back in place it does again -- and a frame's tracing stays far below a frame.
+        {
+            const auto crate = MakeBoxMesh({ -0.6f, 0.0f, -0.6f }, { 0.6f, 1.2f, 0.6f }, AcousticMaterial::Generic);
+            std::vector<IPLSource> swarm(16);
+            for (IPLSource& source : swarm)
+                source = SpatialAudio::CreateSource();
+            auto frame = [&](int step, double wallX)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                SpatialAudio::SetMeshInstance(1, wall, glm::translate(glm::dmat4(1.0), glm::dvec3(wallX, 0.0, 0.0)));
+                for (int i = 0; i < 400; ++i)
+                    SpatialAudio::SetMeshInstance(100 + i, crate, glm::translate(glm::dmat4(1.0),
+                        glm::dvec3((i % 20) - 10.0 + 0.01 * step, 0.0, 2.0 + i / 20)));
+                SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                SpatialAudio::SetSourceInputs(src, inputs);
+                for (size_t i = 0; i < swarm.size(); ++i)
+                {
+                    SpatialAudio::SourceInputs at = inputs;
+                    at.Position = { static_cast<double>(i) - 8.0, 0.3, 12.0 };
+                    SpatialAudio::SetSourceInputs(swarm[i], at);
+                }
+                SpatialAudio::RunDirect();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            };
+            std::vector<double> times;
+            for (int step = 0; step < 60; ++step)
+                times.push_back(frame(step, 0.0));
+            CHECK(SpatialAudio::GetSceneStats().Instances == 401);
+            CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion < 0.2f);
+            frame(60, 100.0);
+            CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion > 0.9f);
+            frame(61, 0.0);
+            CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion < 0.2f);
+            std::sort(times.begin(), times.end());
+            std::cout << "  400 moving meshes, 17 sounds: " << times[times.size() / 2] << " ms a frame (median)\n";
+#ifdef NDEBUG
+            CHECK(times[times.size() / 2] < 3.0);
+#endif
+            for (int i = 0; i < 400; ++i)
+                SpatialAudio::RemoveInstance(100 + i);
+            for (IPLSource& source : swarm)
+                SpatialAudio::ReleaseSource(source);
+            SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+            CHECK(SpatialAudio::GetSceneStats().Instances == 1);
+
+            // Narrow things (0.6 m): out of the scene while they move, in it half a second after they stopped.
+            const auto brick = MakeBoxMesh({ -0.3f, 0.0f, -0.3f }, { 0.3f, 0.6f, 0.3f }, AcousticMaterial::Generic);
+            auto bricks = [&](double x)
+            {
+                for (int i = 0; i < 10; ++i)
+                    SpatialAudio::SetMeshInstance(600 + i, brick, glm::translate(glm::dmat4(1.0), glm::dvec3(x + i, 0.0, 3.0)));
+                SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                return SpatialAudio::GetSceneStats().Instances;
+            };
+            CHECK(bricks(0.0) == 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+            CHECK(bricks(0.0) == 11);
+            CHECK(bricks(0.1) == 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+            CHECK(bricks(0.1) == 11);
+            for (int i = 0; i < 10; ++i)
+                SpatialAudio::RemoveInstance(600 + i);
+            CHECK(SpatialAudio::GetSceneStats().Instances == 1);
+        }
 
         SpatialAudio::ReleaseSource(src);
         SpatialAudio::ClearInstances();
