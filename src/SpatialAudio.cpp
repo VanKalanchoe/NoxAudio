@@ -23,6 +23,7 @@ namespace NoxAudio
         constexpr int32_t kOcclusionSamples = 16;
         constexpr int32_t kTransmissionRays = 3;
         constexpr double kNarrowMeters = 1.0;
+        constexpr double kTinyMeters = 0.08;
         constexpr std::chrono::milliseconds kSettleTime{ 500 };
         constexpr int32_t kMaxRays = 16384;
         constexpr int32_t kDiffuseSamples = 32;
@@ -264,13 +265,16 @@ namespace NoxAudio
 
         // Sound bends around what is narrower than its waves (1 m is 340 Hz): a creature, a projectile, a thrown crate shadows next to
         // nothing, but hundreds of them moving, spawned and destroyed rebuild the scenes every frame. So a narrow thing counts only
-        // while it stands still (a wall may be built of many small bricks); anything wider counts always.
+        // while it stands still (a wall may be built of many small bricks); anything wider counts always, and what is thinner than a
+        // brick (a spent case, a splinter) never.
         bool Counts(const PlacedInstance& instance, const SubScene& sub)
         {
             const glm::dmat3 axes(instance.World);
             const glm::dvec3 size = glm::dvec3(glm::length(axes[0]), glm::length(axes[1]), glm::length(axes[2])) * glm::dvec3(sub.Size) *
                                     static_cast<double>(WorldUnits::ToMeters(1.0f));
             const double width = size.x + size.y + size.z - std::max({ size.x, size.y, size.z }) - std::min({ size.x, size.y, size.z });
+            if (width < kTinyMeters)
+                return false;
             return width >= kNarrowMeters || std::chrono::steady_clock::now() - instance.MovedAt >= kSettleTime;
         }
 
@@ -362,6 +366,7 @@ namespace NoxAudio
                     instance.ReflectMoved = false;
                 }
             }
+            NOXAUDIO_PROFILE_SCOPE("Acoustic Reflection Scene Commit");
             iplSceneCommit(state.ReflectScene);
             iplSimulatorCommit(state.ReflectSimulator);
             state.ReflectDirty = false;
@@ -718,6 +723,7 @@ namespace NoxAudio
             sub.Reading = false;
             const std::shared_ptr<AcousticMesh> mesh = sub.Read.Get();
             sub.Read = {};
+            NOXAUDIO_PROFILE_SCOPE("Acoustic Mesh Build");
             sub.Failed = !mesh || !BuildSubScene(state, sub, *mesh);
             built |= !sub.Failed;
         }
@@ -750,15 +756,11 @@ namespace NoxAudio
             state.SceneDirty = true;
             state.ReflectDirty = true;
         }
-        if (state.SceneDirty)
-        {
-            iplSceneCommit(state.Scene);
-            state.SceneDirty = false;
-            state.SimulatorDirty = true;
-        }
+        // The scenes are built again only for the rays that need them (RunDirect, StartSimulation), not for every step of whatever moves.
         if (Idle(state))
         {
-            SyncReflectScene(state);
+            if (state.RetiredReflect.size() > 256) // (no reflections run: what is gone is still let go)
+                SyncReflectScene(state);
             SyncProbeBatches(state);
         }
     }
@@ -851,6 +853,13 @@ namespace NoxAudio
         if (!s_State)
             return;
         State& state = *s_State;
+        if (state.SceneDirty)
+        {
+            NOXAUDIO_PROFILE_SCOPE("Acoustic Scene Commit");
+            iplSceneCommit(state.Scene);
+            state.SceneDirty = false;
+            state.SimulatorDirty = true;
+        }
         if (state.SimulatorDirty)
         {
             iplSimulatorCommit(state.Simulator);
@@ -909,7 +918,6 @@ namespace NoxAudio
         if (!s_State || !Idle(*s_State))
             return false;
         State& state = *s_State;
-        SyncReflectScene(state);
         SyncProbeBatches(state);
 
         std::array<bool, MaxReflectionSources> wanted{};
@@ -923,6 +931,10 @@ namespace NoxAudio
         for (const PathingRequest& request : pathing)
             if (request.Slot >= 0 && request.Slot < MaxPathingSources && listenerBatch && listenerBatch->Data->Settings.Pathing && listenerBatch->Data->Contains(request.Position))
                 pathWanted[request.Slot] = true;
+
+        const auto any = [](const auto& slots) { return std::ranges::any_of(slots, [](bool b) { return b; }); };
+        if (listenerWanted || any(wanted) || any(pathWanted))
+            SyncReflectScene(state);
 
         bool changed = false;
         auto setAdded = [&](IPLSource source, bool want, bool& added)
