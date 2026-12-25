@@ -187,7 +187,10 @@ namespace NoxAudio
                 }
                 const float level = run.Float(Level) * velocity;
                 const float drive = std::max(run.Float(Drive), 0.0f);
-                const float preGain = 1.0f + drive * 4.0f, postGain = drive > 0.0f ? 1.0f / std::tanh(std::min(preGain, 6.0f)) : 1.0f;
+                const float preGain = 1.0f + drive * 6.5f;
+                const float bias = std::min(drive * 0.15f, 0.25f);
+                const float dcBias = std::tanh(bias);
+                const float postGain = drive > 0.0f ? 1.0f / std::tanh(std::min(preGain, 8.0f)) : 1.0f;
                 const float octaves = run.Float(FilterEnvelope) * (0.4f + 0.75f * velocity);
                 const float cutoffBase = std::log2(std::max(run.Float(Cutoff), 16.0f));
                 NoteEvents events(run);
@@ -244,8 +247,8 @@ namespace NoxAudio
                     r += centre;
                     if (drive > 0.0f)
                     {
-                        l = std::tanh(l * preGain) * postGain;
-                        r = std::tanh(r * preGain) * postGain;
+                        l = (std::tanh(l * preGain + bias) - dcBias) * postGain;
+                        r = (std::tanh(r * preGain + bias) - dcBias) * postGain;
                     }
                     const bool ended = state.Amp.Tick();
                     state.Filter.Tick();
@@ -277,7 +280,7 @@ namespace NoxAudio
 
         // ---- FM Voice ---------------------------------------------------------------------------------------------------------
 
-        // Two pairs of sines, each a carrier whose phase a modulator bends (Chowning's FM, as the DX pianos and bells are built): the
+        // Two pairs of sines, each a carrier whose phase a modulator bends (Chowning's FM, as classic digital pianos and bells are built): the
         // first is the body, the second -- shorter, at another ratio -- the tine, the hammer, the shimmer.
         struct FMVoice
         {
@@ -798,7 +801,7 @@ namespace NoxAudio
         }
 
         // One drum hit: a drum head (a sine whose pitch falls, with its second mode), metal (six square waves no scale holds, as the
-        // TR-808's cymbals), noise and wood, mixed and shaped per drum and kit.
+        // classic analog drum machine cymbals), noise and wood, mixed and shaped per drum and kit.
         struct DrumVoice
         {
             enum Pin : uint32_t { Frequency, NoteOn, NoteOff, Velocity, Tune, DecayScale, Tone, Level };

@@ -117,8 +117,9 @@ namespace NoxAudio
                     ToOutputStereo(left, leftPin, right, rightPin);
                     return;
                 }
+                const float dryDb = wetDb > -6.0f ? -(wetDb + 6.0f) * 1.25f : 0.0f;
                 const uint32_t reverb = Node("Reverb", { { "Decay Time", decay }, { "Room Size", roomSize },
-                                                         { "Wet", wetDb }, { "Dry", 0.0f }, { "Width", width } });
+                                                         { "Wet", wetDb }, { "Dry", dryDb }, { "Width", width } });
                 Link(left, leftPin, reverb, 0);
                 Link(right, rightPin, reverb, 1);
                 ToOutputStereo(reverb, 0, reverb, 1);
@@ -203,6 +204,7 @@ namespace NoxAudio
             d.Min = min;
             d.Max = max;
             d.Default = def;
+            d.Logarithmic = (d.Unit == "Hz");
             return d;
         }
 
@@ -293,8 +295,8 @@ namespace NoxAudio
 
             // Piano hammer brightness envelope: opens bright on attack and settles to warm body.
             const uint32_t filterEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", 0.18f + punch * 0.45f } });
-            const float lowCut = std::max(280.0f, brightness * 0.25f);
-            const float highCut = std::clamp(brightness * (0.85f + punch * 0.65f), 400.0f, 14000.0f);
+            const float lowCut = std::max(100.0f, brightness * 0.25f);
+            const float highCut = std::clamp(brightness * (0.85f + punch * 0.65f), 160.0f, 14000.0f);
             const uint32_t cutoff = b.Node("Map Range", { { "Out Min", lowCut }, { "Out Max", highCut } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.08f }, { "Drive", 1.1f } });
             b.Link(on, 0, filterEnv, 0);
@@ -324,7 +326,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 2. Electric Piano: warm Rhodes sine body + bell tine sparkle + stereo chorus + room reverb.
+        // 2. Electric Piano: warm tine sine body + bell tine sparkle + stereo chorus + room reverb.
         void BuildElectricPiano(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float bassDb = Val(values, dials, 0);
@@ -440,7 +442,8 @@ namespace NoxAudio
             const uint32_t warmTri = b.ScaledOsc(freq, 1.0f, Triangle, 0.25f);
             const uint32_t sum = b.MixAudio(b.MixAudio(sub, subOct), warmTri);
 
-            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", warmth }, { "Resonance", 0.10f }, { "Drive", 1.05f } });
+            const float driveNorm = std::clamp(grit / 18.0f, 0.0f, 1.0f);
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", warmth }, { "Resonance", 0.10f }, { "Drive", 1.05f + driveNorm * 0.95f } });
             b.Link(sum, 0, filter, 0);
 
             const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", punch }, { "Decay Time", 0.4f },
@@ -463,8 +466,9 @@ namespace NoxAudio
 
             if (grit > 0.2f)
             {
-                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", grit },
-                                                             { "Tone", 2400.0f }, { "Output", -grit * 0.35f }, { "Mix", 0.45f } });
+                const float distMix = std::clamp(0.35f + driveNorm * 0.50f, 0.0f, 0.85f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", grit * 1.35f },
+                                                             { "Tone", 3200.0f }, { "Output", -grit * 0.22f }, { "Mix", distMix } });
                 b.Link(level, 0, dist, 0);
                 b.Link(level, 0, dist, 1);
                 b.ToOutputStereo(dist, 0, dist, 1, env, 2);
@@ -496,10 +500,11 @@ namespace NoxAudio
             const uint32_t sub = b.ScaledOsc(freq, 0.5f, Sine, 0.70f);
             const uint32_t sum = b.MixAudio(b.MixAudio(saw1, saw2), sub);
 
+            const float gritNorm = std::clamp(grit / 24.0f, 0.0f, 1.0f);
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", punch } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(140.0f, brightness * 0.15f) },
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(90.0f, brightness * 0.15f) },
                                                           { "Out Max", brightness } });
-            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", bite }, { "Drive", 1.5f } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", bite }, { "Drive", 1.4f + gritNorm * 1.2f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -522,8 +527,9 @@ namespace NoxAudio
             b.Link(loud, 0, eq, 0);
             const uint32_t level = b.ScaleAudio(eq, 0.36f);
 
-            const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", grit },
-                                                         { "Tone", 4200.0f }, { "Output", -grit * 0.22f }, { "Mix", grit > 0.1f ? 0.5f : 0.0f } });
+            const float distMix = grit > 0.1f ? std::clamp(0.30f + gritNorm * 0.60f, 0.0f, 0.90f) : 0.0f;
+            const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", grit * 1.25f },
+                                                         { "Tone", 4400.0f }, { "Output", -grit * 0.18f }, { "Mix", distMix } });
             b.Link(level, 0, dist, 0);
             b.Link(level, 0, dist, 1);
             b.ToOutputStereo(dist, 0, dist, 1, env, 2);
@@ -602,7 +608,7 @@ namespace NoxAudio
             b.Link(on, 0, env, 0);
             b.Link(off, 0, env, 1);
 
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(240.0f, brightness * 0.16f) },
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(110.0f, brightness * 0.16f) },
                                                           { "Out Max", brightness } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", bite }, { "Drive", 1.35f } });
             b.Link(env, 1, cutoff, 0);
@@ -751,7 +757,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(saw, tri);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.25f } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(260.0f, brightness * 0.14f) },
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, brightness * 0.14f) },
                                                           { "Out Max", brightness } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.15f } });
             b.Link(on, 0, fEnv, 0);
@@ -778,7 +784,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 11. Crystal Chime: sparkling 90s digital FM-style crystal bell (PS1 shimmer!) + chorus + stereo ping-pong echo + long reverb.
+        // 11. Crystal Chime: sparkling 90s digital FM-style crystal bell (retro console shimmer!) + chorus + stereo ping-pong echo + long reverb.
         void BuildCrystalChime(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float sparkleDb = Val(values, dials, 0);
@@ -895,8 +901,8 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(fund, tri), woodSaw);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", pluck } });
-            const float loCut = std::max(140.0f, warmth * 0.28f);
-            const float hiCut = std::clamp(warmth * 1.9f, 260.0f, 6500.0f);
+            const float loCut = std::max(90.0f, warmth * 0.28f);
+            const float hiCut = std::clamp(warmth * 1.9f, 140.0f, 6500.0f);
             const uint32_t cutoff = b.Node("Map Range", { { "Out Min", loCut }, { "Out Max", hiCut } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.12f }, { "Drive", 1.15f } });
             b.Link(on, 0, fEnv, 0);
@@ -1006,7 +1012,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(fund, h2), b.MixAudio(body, h3));
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", 0.38f } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(320.0f, bright * 0.18f) },
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, bright * 0.18f) },
                                                           { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.10f } });
             b.Link(on, 0, fEnv, 0);
@@ -1193,7 +1199,7 @@ namespace NoxAudio
                                                             { "Sustain Level", 0.78f }, { "Release Time", 0.25f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(off, 0, fEnv, 1);
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(600.0f, bright * 0.35f) }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, bright * 0.35f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.14f }, { "Drive", 1.15f } });
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -1245,7 +1251,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(s1, s2), h2);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", std::max(0.03f, pluck * 0.45f) } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", 260.0f }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::min(260.0f, bright * 0.35f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.14f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -1269,7 +1275,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 20. Banjo: bright, twangy country/folk plucked banjo with resonant drum-head peak (iconic Stardew farm vibe!).
+        // 20. Banjo: bright, twangy country/folk plucked banjo with resonant drum-head peak (sunny pastoral farm vibe!).
         void BuildBanjo(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float twang = Val(values, dials, 0);
@@ -1290,7 +1296,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(str1, str2), h2);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", snap } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(550.0f, twang * 0.22f) }, { "Out Max", twang } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, twang * 0.22f) }, { "Out Max", twang } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.22f }, { "Drive", 1.2f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -1318,7 +1324,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 21. Koto: crisp East-Asian silk-string pluck with pitch-snap attack (FL Studio Sakura style!).
+        // 21. Koto: crisp East-Asian silk-string pluck with pitch-snap attack.
         void BuildKoto(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float bright = Val(values, dials, 0);
@@ -1353,7 +1359,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(s1, s2), s3);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.24f } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(450.0f, bright * 0.16f) }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, bright * 0.16f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.18f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -1473,7 +1479,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 24. FM Bell Piano: glossy 80s/90s DX7 / JRPG crystalline electric piano (FL Studio DX10 / Sytrus style!).
+        // 24. FM Bell Piano: glossy 80s/90s crystalline FM electric piano.
         void BuildFMBellPiano(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float bellHz = Val(values, dials, 0);
@@ -1498,7 +1504,7 @@ namespace NoxAudio
             b.Link(b.MixAudio(carrier, harm2), 0, body, 0);
             b.Link(bodyEnv, 0, body, 1);
 
-            // Classic DX7 crystalline 7x & 14x bell tines
+            // Classic FM crystalline 7x & 14x bell tines
             const uint32_t tine1 = b.ScaledOsc(freq, 7.0f, Sine, 0.24f);
             const uint32_t tine2 = b.ScaledOsc(freq, 3.0f, Sine, 0.20f);
             const uint32_t tEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.26f } });
@@ -1545,7 +1551,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(p8, p4);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", quill } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(700.0f, bright * 0.25f) }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, bright * 0.25f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.16f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -1570,7 +1576,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 26. Ocarina: pure, warm hollow clay-vessel melody with silky vibrato (Zelda-style adventure wind — zero harsh hiss!).
+        // 26. Ocarina: pure, warm hollow clay-vessel melody with silky vibrato (airy adventure wind — zero harsh hiss!).
         void BuildOcarina(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float tone = Val(values, dials, 0);
@@ -1624,7 +1630,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 27. Clarinet: warm, hollow woody odd-harmonic reed instrument (classic cozy town & Pixar/JRPG woodwind!).
+        // 27. Clarinet: warm, hollow woody odd-harmonic reed instrument (classic cozy town & storybook woodwind!).
         void BuildClarinet(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float tone = Val(values, dials, 0);
@@ -1689,7 +1695,7 @@ namespace NoxAudio
                                                             { "Sustain Level", 0.72f }, { "Release Time", 0.16f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(off, 0, fEnv, 1);
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(550.0f, bright * 0.22f) }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, bright * 0.22f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", blare }, { "Drive", 1.35f } });
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -1716,7 +1722,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 29. Pluck Synth: modern crisp electronic/arcade supersaw pluck with chorus & echo (FL Studio Harmless / Sytrus style!).
+        // 29. Pluck Synth: modern crisp electronic/arcade supersaw pluck with chorus & echo.
         void BuildPluckSynth(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float bright = Val(values, dials, 0);
@@ -1737,7 +1743,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(s1, s2), s3);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", pluck } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", 240.0f }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::min(240.0f, bright * 0.35f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.22f }, { "Drive", 1.15f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -1771,7 +1777,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 30. Chiptune Lead: expressive indie-game vibrato pulse lead (Celeste / Undertale / Shovel Knight style!).
+        // 30. Chiptune Lead: expressive indie-game vibrato pulse lead.
         void BuildChiptuneLead(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float tone = Val(values, dials, 0);
@@ -1832,7 +1838,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // 31. Electric Bass: warm fingered rock/indie/funk electric bass guitar (FL Studio BooBass style!).
+        // 31. Electric Bass: warm fingered rock/indie/funk electric bass guitar.
         void BuildElectricBass(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float bassDb = Val(values, dials, 0);
@@ -1852,9 +1858,10 @@ namespace NoxAudio
             const uint32_t sub = b.ScaledOsc(freq, 1.0f, Sine, 0.45f);
             const uint32_t sum = b.MixAudio(b.MixAudio(fund, stringSaw), sub);
 
+            const float driveNorm = std::clamp(driveDb / 18.0f, 0.0f, 1.0f);
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", punch } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(180.0f, tone * 0.25f) }, { "Out Max", tone } });
-            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.14f }, { "Drive", 1.15f } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(100.0f, tone * 0.25f) }, { "Out Max", tone } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.14f }, { "Drive", 1.15f + driveNorm * 0.85f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -1878,8 +1885,9 @@ namespace NoxAudio
 
             if (driveDb > 0.2f)
             {
-                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", driveDb },
-                                                             { "Tone", 2600.0f }, { "Output", -driveDb * 0.3f }, { "Mix", 0.45f } });
+                const float distMix = std::clamp(0.35f + driveNorm * 0.50f, 0.0f, 0.85f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", driveDb * 1.35f },
+                                                             { "Tone", 3400.0f }, { "Output", -driveDb * 0.20f }, { "Mix", distMix } });
                 b.Link(level, 0, dist, 0);
                 b.Link(level, 0, dist, 1);
                 b.ToOutputStereo(dist, 0, dist, 1, env, 2);
@@ -1978,7 +1986,7 @@ namespace NoxAudio
                                                             { "Sustain Level", 0.76f }, { "Release Time", 0.28f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(off, 0, fEnv, 1);
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(320.0f, bright * 0.28f) }, { "Out Max", bright } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(100.0f, bright * 0.28f) }, { "Out Max", bright } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.14f }, { "Drive", 1.12f } });
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -2030,7 +2038,7 @@ namespace NoxAudio
             const uint32_t sum = b.MixAudio(b.MixAudio(fund, tri), saw);
 
             const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.002f }, { "Decay", pluck } });
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(240.0f, warmth * 0.20f) }, { "Out Max", warmth } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(120.0f, warmth * 0.20f) }, { "Out Max", warmth } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.10f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(fEnv, 1, cutoff, 0);
@@ -2083,7 +2091,7 @@ namespace NoxAudio
                                                             { "Sustain Level", 0.72f }, { "Release Time", 0.28f } });
             b.Link(on, 0, fEnv, 0);
             b.Link(off, 0, fEnv, 1);
-            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(280.0f, warmth * 0.24f) }, { "Out Max", warmth } });
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(110.0f, warmth * 0.24f) }, { "Out Max", warmth } });
             const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", depth }, { "Drive", 1.18f } });
             b.Link(fEnv, 1, cutoff, 0);
             b.Link(sum, 0, filter, 0);
@@ -2112,7 +2120,7 @@ namespace NoxAudio
             out = std::move(b.Graph);
         }
 
-        // Celesta: velvety felt-hammer orchestral bell keyboard — dreamy fairy-tale sparkle for Ghibli & RPG waltzes!
+        // Celesta: velvety felt-hammer orchestral bell keyboard — dreamy fairy-tale sparkle for orchestral & RPG waltzes!
         void BuildCelesta(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
         {
             const float glowDb = Val(values, dials, 0);
@@ -2163,6 +2171,600 @@ namespace NoxAudio
             b.Link(level, 0, chorus, 0);
             b.Link(level, 0, chorus, 1);
             b.ReverbToOutput(chorus, 0, chorus, 1, 2.8f, 0.84f, spaceDb, 1.0f);
+            out = std::move(b.Graph);
+        }
+
+        // Pulse: raw variable-width analog pulse wave synth with sub octave and warm drive.
+        void BuildPulse(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float width = Val(values, dials, 0);
+            const float tone = Val(values, dials, 1);
+            const float sub = Val(values, dials, 2);
+            const float driveDb = Val(values, dials, 3);
+            const float release = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t freq = b.Parameter(kInstrumentFrequency, false, 261.63f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.82f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const uint32_t p1 = b.ScaledOsc(freq, 1.0f, Square, 0.62f, width);
+            const uint32_t p2 = b.ScaledOsc(freq, 1.003f, Square, 0.28f, std::clamp(width * 1.15f, 0.08f, 0.50f));
+            uint32_t sum = b.MixAudio(p1, p2);
+            if (sub > 0.01f)
+                sum = b.MixAudio(sum, b.ScaledOsc(freq, 0.5f, Sine, sub * 0.62f));
+
+            const float driveNorm = std::clamp(driveDb / 24.0f, 0.0f, 1.0f);
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.16f }, { "Drive", 1.1f + driveNorm * 1.1f } });
+            b.Link(sum, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", 0.005f }, { "Decay Time", 0.25f },
+                                                           { "Sustain Level", 0.78f }, { "Release Time", release } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.28f);
+            if (driveDb > 0.2f)
+            {
+                const float distMix = std::clamp(0.30f + driveNorm * 0.55f, 0.0f, 0.85f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", driveDb * 1.2f },
+                                                             { "Tone", std::min(16000.0f, tone * 1.6f) }, { "Output", -driveDb * 0.20f }, { "Mix", distMix } });
+                b.Link(level, 0, dist, 0);
+                b.Link(level, 0, dist, 1);
+                b.ToOutputStereo(dist, 0, dist, 1, env, 2);
+            }
+            else
+            {
+                b.ToOutputStereo(level, 0, level, 0, env, 2);
+            }
+            out = std::move(b.Graph);
+        }
+
+        // Wave: morphing smooth wavetable synth (Sine -> Triangle -> Saw) with detune chorus and reverb.
+        void BuildWave(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float morph = Val(values, dials, 0);
+            const float tone = Val(values, dials, 1);
+            const float detune = Val(values, dials, 2);
+            const float attack = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t freq = b.Parameter(kInstrumentFrequency, false, 261.63f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.80f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const float wSine = morph < 0.5f ? (1.0f - morph * 2.0f) : 0.0f;
+            const float wTri = morph < 0.5f ? (morph * 2.0f) : (2.0f - morph * 2.0f);
+            const float wSaw = morph > 0.5f ? ((morph - 0.5f) * 2.0f) : 0.0f;
+
+            uint32_t voice = 0;
+            auto addWave = [&](int32_t wf, float ratio, float gain)
+            {
+                if (gain <= 1e-4f)
+                    return;
+                const uint32_t osc = b.ScaledOsc(freq, ratio, wf, gain);
+                voice = voice ? b.MixAudio(voice, osc) : osc;
+            };
+            const float detRatio = 1.0f + detune * 0.0075f;
+            addWave(Sine, 1.0f, wSine * 0.72f);
+            addWave(Triangle, 1.0f, wTri * 0.68f);
+            addWave(Saw, 1.0f, wSaw * 0.56f);
+            if (detune > 0.01f)
+            {
+                addWave(Sine, detRatio, wSine * 0.36f);
+                addWave(Triangle, detRatio, wTri * 0.34f);
+                addWave(Saw, detRatio, wSaw * 0.30f);
+            }
+
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.14f } });
+            b.Link(voice, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", attack }, { "Decay Time", 0.35f },
+                                                           { "Sustain Level", 0.82f }, { "Release Time", 0.35f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.28f);
+            const uint32_t chorus = b.Node("Chorus", { { "Rate", 0.75f }, { "Depth", 4.0f }, { "Mix", detune * 0.55f } });
+            b.Link(level, 0, chorus, 0);
+            b.Link(level, 0, chorus, 1);
+            b.ReverbToOutput(chorus, 0, chorus, 1, 2.1f, 0.72f, spaceDb, 0.95f);
+            out = std::move(b.Graph);
+        }
+
+        // Boom Sub: punchy Trap/Hip-Hop sub bass with pitch-envelope kick punch + warm saturation.
+        void BuildBoomSub(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float punch = Val(values, dials, 0);
+            const float driveDb = Val(values, dials, 1);
+            const float tone = Val(values, dials, 2);
+            const float decay = Val(values, dials, 3);
+            const float bassDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t baseFreq = b.Parameter(kInstrumentFrequency, false, 55.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.90f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            uint32_t freq = baseFreq;
+            if (punch > 0.01f)
+            {
+                const uint32_t pEnv = b.Node("AD Envelope", { { "Attack", 0.0005f }, { "Decay", 0.032f + punch * 0.045f } });
+                const uint32_t pRatio = b.Node("Map Range", { { "Out Min", 1.0f }, { "Out Max", 1.0f + punch * 3.0f } });
+                const uint32_t pf = b.Node("Multiply");
+                b.Link(on, 0, pEnv, 0);
+                b.Link(pEnv, 1, pRatio, 0);
+                b.Link(baseFreq, 0, pf, 0);
+                b.Link(pRatio, 0, pf, 1);
+                freq = pf;
+            }
+
+            const uint32_t sub = b.ScaledOsc(freq, 1.0f, Sine, 0.82f);
+            const uint32_t warmTri = b.ScaledOsc(freq, 1.0f, Triangle, 0.24f);
+            const uint32_t sum = b.MixAudio(sub, warmTri);
+
+            const float driveNorm = std::clamp(driveDb / 24.0f, 0.0f, 1.0f);
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.08f }, { "Drive", 1.12f + driveNorm * 1.15f } });
+            b.Link(sum, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", 0.002f }, { "Decay Time", decay },
+                                                           { "Sustain Level", 0.12f }, { "Release Time", 0.16f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t eq = b.Node("Parametric EQ", { { "Low Frequency", 75.0f }, { "Low Gain", bassDb } });
+            b.Link(loud, 0, eq, 0);
+            const uint32_t level = b.ScaleAudio(eq, 0.30f);
+
+            if (driveDb > 0.2f)
+            {
+                const float distMix = std::clamp(0.32f + driveNorm * 0.55f, 0.0f, 0.88f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(3) }, { "Drive", driveDb * 1.25f },
+                                                             { "Tone", 2600.0f }, { "Output", -driveDb * 0.22f }, { "Mix", distMix } });
+                b.Link(level, 0, dist, 0);
+                b.Link(level, 0, dist, 1);
+                b.ToOutputStereo(dist, 0, dist, 1, env, 2);
+            }
+            else
+            {
+                b.ToOutputStereo(level, 0, level, 0, env, 2);
+            }
+            out = std::move(b.Graph);
+        }
+
+        // Acid Bass: squelchy resonant monophonic acid synth bass.
+        void BuildAcidBass(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float cutoffHz = Val(values, dials, 0);
+            const float reso = Val(values, dials, 1);
+            const float envDecay = Val(values, dials, 2);
+            const float driveDb = Val(values, dials, 3);
+            const float decay = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t freq = b.Parameter(kInstrumentFrequency, false, 73.42f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.88f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const uint32_t saw = b.ScaledOsc(freq, 1.0f, Saw, 0.70f);
+            const uint32_t sq = b.ScaledOsc(freq, 1.0f, Square, 0.28f, 0.42f);
+            const uint32_t sum = b.MixAudio(saw, sq);
+
+            const float driveNorm = std::clamp(driveDb / 24.0f, 0.0f, 1.0f);
+            const uint32_t fEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", envDecay } });
+            const float lowCut = std::max(95.0f, cutoffHz * 0.32f);
+            const float highCut = std::clamp(cutoffHz * 4.2f, 220.0f, 12000.0f);
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", lowCut }, { "Out Max", highCut } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", reso }, { "Drive", 1.55f + driveNorm * 1.75f } });
+            b.Link(on, 0, fEnv, 0);
+            b.Link(fEnv, 1, cutoff, 0);
+            b.Link(sum, 0, filter, 0);
+            b.Link(cutoff, 0, filter, 1);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", 0.002f }, { "Decay Time", decay },
+                                                           { "Sustain Level", 0.24f }, { "Release Time", 0.08f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.28f);
+            if (driveDb > 0.2f)
+            {
+                const float distMix = std::clamp(0.35f + driveNorm * 0.55f, 0.0f, 0.90f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", driveDb * 1.15f },
+                                                             { "Tone", 5500.0f }, { "Output", -driveDb * 0.22f }, { "Mix", distMix } });
+                b.Link(level, 0, dist, 0);
+                b.Link(level, 0, dist, 1);
+                b.ToOutputStereo(dist, 0, dist, 1, env, 2);
+            }
+            else
+            {
+                b.ToOutputStereo(level, 0, level, 0, env, 2);
+            }
+            out = std::move(b.Graph);
+        }
+
+        // Breakbeat: punchy keyboard-playable break-kick/tom/snare drum synth for Steps and Piano Roll.
+        void BuildBreakbeat(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float punch = Val(values, dials, 0);
+            const float snap = Val(values, dials, 1);
+            const float tone = Val(values, dials, 2);
+            const float driveDb = Val(values, dials, 3);
+            const float roomDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t baseFreq = b.Parameter(kInstrumentFrequency, false, 110.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.90f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            b.Parameter(kInstrumentNoteOff, true);
+
+            // Tuned punchy break drum body
+            const uint32_t pEnv = b.Node("AD Envelope", { { "Attack", 0.0005f }, { "Decay", 0.042f + punch * 0.045f } });
+            const uint32_t pRatio = b.Node("Map Range", { { "Out Min", 1.0f }, { "Out Max", 1.0f + punch * 2.8f } });
+            const uint32_t pf = b.Node("Multiply");
+            b.Link(on, 0, pEnv, 0);
+            b.Link(pEnv, 1, pRatio, 0);
+            b.Link(baseFreq, 0, pf, 0);
+            b.Link(pRatio, 0, pf, 1);
+
+            const uint32_t bodyOsc = b.MixAudio(b.ScaledOsc(pf, 1.0f, Sine, 0.78f), b.ScaledOsc(pf, 1.0f, Triangle, 0.34f));
+            const uint32_t bodyEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.22f + punch * 0.18f } });
+            b.Link(on, 0, bodyEnv, 0);
+            const uint32_t body = b.Node("Multiply (Audio)");
+            b.Link(bodyOsc, 0, body, 0);
+            b.Link(bodyEnv, 0, body, 1);
+
+            // Crisp breakbeat snare/transient snap
+            uint32_t mix = body;
+            if (snap > 0.01f)
+            {
+                const uint32_t noise = b.Node("Noise", { { "Type", int32_t(0) } });
+                const uint32_t hp = b.Node("One-Pole High Pass", { { "Frequency", 1100.0f } });
+                const uint32_t lp = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.16f } });
+                const uint32_t snapEnv = b.Node("AD Envelope", { { "Attack", 0.001f }, { "Decay", 0.055f + snap * 0.13f } });
+                const uint32_t shapedSnap = b.Node("Multiply (Audio)");
+                b.Link(noise, 0, hp, 0);
+                b.Link(hp, 0, lp, 0);
+                b.Link(on, 0, snapEnv, 0);
+                b.Link(lp, 0, shapedSnap, 0);
+                b.Link(snapEnv, 0, shapedSnap, 1);
+                mix = b.MixAudio(body, b.ScaleAudio(shapedSnap, snap * 0.58f));
+            }
+
+            const uint32_t loud = b.Node("Gain");
+            b.Link(mix, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+            const uint32_t level = b.ScaleAudio(loud, 0.36f);
+
+            uint32_t outL = level, outR = level;
+            uint32_t outRPin = 0;
+            if (driveDb > 0.2f)
+            {
+                const float driveNorm = std::clamp(driveDb / 24.0f, 0.0f, 1.0f);
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", driveDb * 1.15f },
+                                                             { "Tone", std::min(16000.0f, tone * 1.6f) }, { "Output", -driveDb * 0.22f },
+                                                             { "Mix", std::clamp(0.35f + driveNorm * 0.50f, 0.0f, 0.85f) } });
+                b.Link(level, 0, dist, 0);
+                b.Link(level, 0, dist, 1);
+                outL = dist;
+                outR = dist;
+                outRPin = 1;
+            }
+            b.ReverbToOutput(outL, 0, outR, outRPin, 0.85f, 0.45f, roomDb, 0.78f);
+            out = std::move(b.Graph);
+        }
+
+        // Wind: expressive breath/wind exciter morphing from soft airy puff to pure whistled tone.
+        void BuildWind(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float lips = Val(values, dials, 0);
+            const float tone = Val(values, dials, 1);
+            const float attack = Val(values, dials, 2);
+            const float release = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t baseFreq = b.Parameter(kInstrumentFrequency, false, 523.25f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.80f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const uint32_t lfo = b.Node("LFO", { { "Shape", int32_t(0) }, { "Frequency", 5.2f },
+                                                 { "Min", 0.993f }, { "Max", 1.007f } });
+            const uint32_t freq = b.Node("Multiply");
+            b.Link(baseFreq, 0, freq, 0);
+            b.Link(lfo, 0, freq, 1);
+
+            // Airy breath noise through a pitch-tracked bandpass + gentle airy hiss
+            const uint32_t pink = b.Node("Noise", { { "Type", int32_t(1) } });
+            const uint32_t airBp = b.Node("Biquad Filter", { { "Type", int32_t(2) }, { "Q", 2.4f + lips * 3.6f } });
+            b.Link(pink, 0, airBp, 0);
+            b.Link(freq, 0, airBp, 1);
+            const float breathGain = (1.0f - lips * 0.65f) * 0.65f;
+            uint32_t sum = b.MixAudio(b.ScaleAudio(airBp, breathGain * 1.4f), b.ScaleAudio(pink, breathGain * 0.25f));
+
+            if (lips > 0.01f)
+            {
+                const uint32_t whistle = b.MixAudio(b.ScaledOsc(freq, 1.0f, Sine, 0.78f * lips),
+                                                    b.ScaledOsc(freq, 2.0f, Sine, 0.14f * lips));
+                sum = b.MixAudio(sum, whistle);
+            }
+
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.12f } });
+            b.Link(sum, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", attack }, { "Decay Time", 0.30f },
+                                                           { "Sustain Level", 0.85f }, { "Release Time", release } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.30f);
+            b.ReverbToOutput(level, 0, level, 0, 2.4f, 0.76f, spaceDb, 0.92f);
+            out = std::move(b.Graph);
+        }
+
+        // Kazoo: playful buzzy nasal membrane reed with vibrato.
+        void BuildKazoo(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float buzz = Val(values, dials, 0);
+            const float tone = Val(values, dials, 1);
+            const float vibrato = Val(values, dials, 2);
+            const float attack = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t baseFreq = b.Parameter(kInstrumentFrequency, false, 440.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.82f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            uint32_t freq = baseFreq;
+            if (vibrato > 0.01f)
+            {
+                const float depth = vibrato * 0.016f;
+                const uint32_t lfo = b.Node("LFO", { { "Shape", int32_t(0) }, { "Frequency", 6.2f },
+                                                     { "Min", 1.0f - depth }, { "Max", 1.0f + depth } });
+                const uint32_t vf = b.Node("Multiply");
+                b.Link(baseFreq, 0, vf, 0);
+                b.Link(lfo, 0, vf, 1);
+                freq = vf;
+            }
+
+            const uint32_t reed1 = b.ScaledOsc(freq, 1.0f, Square, 0.55f, 0.18f);
+            const uint32_t reed2 = b.ScaledOsc(freq, 1.001f, Saw, 0.45f);
+            const uint32_t sum = b.MixAudio(reed1, reed2);
+
+            const uint32_t nasal = b.Node("Biquad Filter", { { "Type", int32_t(4) }, { "Frequency", 1350.0f },
+                                                             { "Q", 2.6f }, { "Gain", 5.5f + buzz * 5.0f } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.20f }, { "Drive", 1.35f + buzz * 2.0f } });
+            b.Link(sum, 0, nasal, 0);
+            b.Link(nasal, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", attack }, { "Decay Time", 0.15f },
+                                                           { "Sustain Level", 0.85f }, { "Release Time", 0.09f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.24f);
+            const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", 4.0f + buzz * 14.0f },
+                                                         { "Tone", tone }, { "Output", -buzz * 3.5f }, { "Mix", 0.35f + buzz * 0.45f } });
+            b.Link(level, 0, dist, 0);
+            b.Link(level, 0, dist, 1);
+            b.ReverbToOutput(dist, 0, dist, 1, 1.2f, 0.50f, spaceDb, 0.78f);
+            out = std::move(b.Graph);
+        }
+
+        // Harmonica: expressive bluesy reed harmonica with chamber formant, vibrato, and subtle breath.
+        void BuildHarmonica(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float reed = Val(values, dials, 0);
+            const float tone = Val(values, dials, 1);
+            const float vibrato = Val(values, dials, 2);
+            const float breath = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t baseFreq = b.Parameter(kInstrumentFrequency, false, 392.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.84f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            uint32_t freq = baseFreq;
+            if (vibrato > 0.01f)
+            {
+                const float depth = vibrato * 0.013f;
+                const uint32_t lfo = b.Node("LFO", { { "Shape", int32_t(0) }, { "Frequency", 5.6f },
+                                                     { "Min", 1.0f - depth }, { "Max", 1.0f + depth } });
+                const uint32_t vf = b.Node("Multiply");
+                b.Link(baseFreq, 0, vf, 0);
+                b.Link(lfo, 0, vf, 1);
+                freq = vf;
+            }
+
+            const uint32_t r1 = b.ScaledOsc(freq, 1.0f, Saw, 0.46f);
+            const uint32_t r2 = b.ScaledOsc(freq, 1.0015f, Square, 0.34f * (0.4f + reed * 0.6f), 0.30f);
+            const uint32_t body = b.ScaledOsc(freq, 1.0f, Triangle, 0.34f);
+            uint32_t sum = b.MixAudio(b.MixAudio(r1, r2), body);
+
+            if (breath > 0.01f)
+            {
+                const uint32_t pink = b.Node("Noise", { { "Type", int32_t(1) } });
+                const uint32_t bp = b.Node("Biquad Filter", { { "Type", int32_t(2) }, { "Frequency", 2200.0f }, { "Q", 1.8f } });
+                b.Link(pink, 0, bp, 0);
+                sum = b.MixAudio(sum, b.ScaleAudio(bp, breath * 0.16f));
+            }
+
+            const uint32_t chamber = b.Node("Biquad Filter", { { "Type", int32_t(4) }, { "Frequency", 1600.0f }, { "Q", 1.9f }, { "Gain", 4.5f } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", 0.15f }, { "Drive", 1.15f + reed * 0.85f } });
+            b.Link(sum, 0, chamber, 0);
+            b.Link(chamber, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", 0.035f }, { "Decay Time", 0.20f },
+                                                           { "Sustain Level", 0.88f }, { "Release Time", 0.14f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.25f);
+            b.ReverbToOutput(level, 0, level, 0, 1.8f, 0.65f, spaceDb, 0.85f);
+            out = std::move(b.Graph);
+        }
+
+        // Supersaw Pad: wide lush EDM/game trance supersaw pad with stereo shaper and cathedral reverb.
+        void BuildSupersawPad(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float tone = Val(values, dials, 0);
+            const float detune = Val(values, dials, 1);
+            const float swell = Val(values, dials, 2);
+            const float width = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t freq = b.Parameter(kInstrumentFrequency, false, 220.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.82f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const float d1 = detune * 0.006f;
+            const float d2 = detune * 0.013f;
+            const uint32_t s0 = b.ScaledOsc(freq, 1.0f, Saw, 0.30f);
+            const uint32_t s1 = b.ScaledOsc(freq, 1.0f + d1, Saw, 0.26f);
+            const uint32_t s2 = b.ScaledOsc(freq, 1.0f - d1, Saw, 0.26f);
+            const uint32_t s3 = b.ScaledOsc(freq, 1.0f + d2, Saw, 0.22f);
+            const uint32_t s4 = b.ScaledOsc(freq, 1.0f - d2, Saw, 0.22f);
+            const uint32_t sub = b.ScaledOsc(freq, 0.5f, Sine, 0.32f);
+            const uint32_t sum = b.MixAudio(b.MixAudio(b.MixAudio(s0, s1), b.MixAudio(s2, s3)), b.MixAudio(s4, sub));
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", swell }, { "Decay Time", 1.0f },
+                                                           { "Sustain Level", 0.85f }, { "Release Time", 1.4f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+
+            const uint32_t cutoff = b.Node("Map Range", { { "Out Min", std::max(140.0f, tone * 0.22f) }, { "Out Max", tone } });
+            const uint32_t filter = b.Node("Ladder Filter", { { "Resonance", 0.16f }, { "Drive", 1.15f } });
+            b.Link(env, 1, cutoff, 0);
+            b.Link(sum, 0, filter, 0);
+            b.Link(cutoff, 0, filter, 1);
+
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.15f);
+            const uint32_t chorus = b.Node("Chorus", { { "Rate", 0.65f }, { "Depth", 5.5f }, { "Mix", width * 0.72f } });
+            b.Link(level, 0, chorus, 0);
+            b.Link(level, 0, chorus, 1);
+
+            const uint32_t shaper = b.Node("Stereo Shaper", { { "Width", 1.0f + width * 0.65f }, { "Spread", width * 6.5f },
+                                                              { "Balance", 0.0f }, { "Mix", 1.0f } });
+            b.Link(chorus, 0, shaper, 0);
+            b.Link(chorus, 1, shaper, 1);
+            b.ReverbToOutput(shaper, 0, shaper, 1, 3.2f, 0.88f, spaceDb, 1.0f);
+            out = std::move(b.Graph);
+        }
+
+        // Groove Synth: aggressive dual-osc EDM/arcade lead.
+        void BuildGrooveSynth(const std::vector<float>& values, const std::vector<InstrumentDial>& dials, NodeGraph& out)
+        {
+            const float tone = Val(values, dials, 0);
+            const float driveDb = Val(values, dials, 1);
+            const float reso = Val(values, dials, 2);
+            const float width = Val(values, dials, 3);
+            const float spaceDb = Val(values, dials, 4);
+
+            GraphBuilder b;
+            const uint32_t freq = b.Parameter(kInstrumentFrequency, false, 440.0f);
+            const uint32_t vel = b.Parameter(kInstrumentVelocity, false, 0.85f);
+            const uint32_t on = b.Parameter(kInstrumentNoteOn, true);
+            const uint32_t off = b.Parameter(kInstrumentNoteOff, true);
+
+            const uint32_t osc1 = b.ScaledOsc(freq, 1.005f, Saw, 0.48f);
+            const uint32_t osc2 = b.ScaledOsc(freq, 0.995f, Square, 0.42f, 0.35f);
+            const uint32_t osc3 = b.ScaledOsc(freq, 2.0f, Saw, 0.18f);
+            const uint32_t sum = b.MixAudio(b.MixAudio(osc1, osc2), osc3);
+
+            const float driveNorm = std::clamp(driveDb / 24.0f, 0.0f, 1.0f);
+            const uint32_t filter = b.Node("Ladder Filter", { { "Frequency", tone }, { "Resonance", reso }, { "Drive", 1.35f + driveNorm * 1.55f } });
+            b.Link(sum, 0, filter, 0);
+
+            const uint32_t env = b.Node("ADSR Envelope", { { "Attack Time", 0.005f }, { "Decay Time", 0.22f },
+                                                           { "Sustain Level", 0.82f }, { "Release Time", 0.24f } });
+            b.Link(on, 0, env, 0);
+            b.Link(off, 0, env, 1);
+            const uint32_t shaped = b.Node("Multiply (Audio)");
+            b.Link(filter, 0, shaped, 0);
+            b.Link(env, 0, shaped, 1);
+            const uint32_t loud = b.Node("Gain");
+            b.Link(shaped, 0, loud, 0);
+            b.Link(vel, 0, loud, 1);
+
+            const uint32_t level = b.ScaleAudio(loud, 0.24f);
+            uint32_t postL = level, postR = level;
+            uint32_t postRPin = 0;
+            if (driveDb > 0.2f)
+            {
+                const uint32_t dist = b.Node("Distortion", { { "Type", int32_t(0) }, { "Drive", driveDb * 1.15f },
+                                                             { "Tone", std::min(15000.0f, tone * 1.5f) }, { "Output", -driveDb * 0.20f },
+                                                             { "Mix", std::clamp(0.35f + driveNorm * 0.45f, 0.0f, 0.82f) } });
+                b.Link(level, 0, dist, 0);
+                b.Link(level, 0, dist, 1);
+                postL = dist;
+                postR = dist;
+                postRPin = 1;
+            }
+            const uint32_t chorus = b.Node("Chorus", { { "Rate", 1.1f }, { "Depth", 4.0f }, { "Mix", width * 0.65f } });
+            b.Link(postL, 0, chorus, 0);
+            b.Link(postR, postRPin, chorus, 1);
+            b.ReverbToOutput(chorus, 0, chorus, 1, 1.8f, 0.68f, spaceDb, 0.95f);
             out = std::move(b.Graph);
         }
 
@@ -2354,14 +2956,14 @@ namespace NoxAudio
                     "Warm acoustic piano with rich harmonics and natural hammer brightness — great for chords and melodies",
                     "Oscillator, Ladder Filter, ADSR Envelope, Parametric EQ, Reverb",
                     { CustomDial("Bass", "Bass", "Adds deep, warm piano body and low-end fullness", "Low Shelf", "dB", -12.0f, 18.0f, 2.0f),
-                      CustomDial("Bright", "Brightness", "Makes the piano crisp and sparkling (high) or mellow and soft (low)", "Tone", "Hz", 600.0f, 9000.0f, 3600.0f),
+                      CustomDial("Bright", "Brightness", "Makes the piano crisp and sparkling (high) or mellow and soft (low)", "Tone", "Hz", 160.0f, 9000.0f, 3600.0f),
                       CustomDial("Sustain", "Sustain", "How long the strings ring out while playing", "Decay", "s", 0.2f, 4.0f, 1.4f),
                       CustomDial("Punch", "Hammer", "How hard the piano hammers strike the strings", "Attack", "%", 0.0f, 1.0f, 0.55f),
                       CustomDial("Space", "Space", "Room reverb around the piano (higher = bigger concert hall)", "Reverb", "dB", -40.0f, 0.0f, -14.0f) },
                     BuildGrandPiano);
 
                 addCustom("Studio Electric Piano", "Keys",
-                    "Smooth Rhodes-style electric piano with glassy bell sparkle — great for lo-fi, pop, and R&B chords",
+                    "Smooth vintage tine electric piano with glassy bell sparkle — great for lo-fi, pop, and R&B chords",
                     "Oscillator, ADSR Envelope, AD Envelope, Chorus, Reverb",
                     { CustomDial("Bass", "Bass", "Adds warm low-end body to the electric piano", "Low Shelf", "dB", -12.0f, 18.0f, 3.0f),
                       CustomDial("Sparkle", "Sparkle", "Turns up the glassy bell-like tine ping on each note", "Tine", "%", 0.0f, 1.0f, 0.35f),
@@ -2371,9 +2973,9 @@ namespace NoxAudio
                     BuildElectricPiano);
 
                 addCustom("FM Bell Piano", "Keys",
-                    "Glossy 80s/90s DX7-style crystalline electric piano (FL Studio DX10 / Sytrus vibe) — magical for JRPGs & synthpop",
+                    "Glossy 80s/90s crystalline FM electric piano with sparkling bell tines — magical for RPGs & synthpop",
                     "Oscillator, Ladder Filter, ADSR Envelope, AD Envelope, Chorus, Reverb",
-                    { CustomDial("Bell", "Bell Tone", "Brightness of the crystalline FM bell tines", "Filter", "Hz", 800.0f, 12000.0f, 6500.0f),
+                    { CustomDial("Bell", "Bell Tone", "Brightness of the crystalline FM bell tines", "Filter", "Hz", 180.0f, 12000.0f, 6500.0f),
                       CustomDial("Ring", "Sustain", "How long the FM piano body rings out", "Decay", "s", 0.3f, 4.0f, 1.6f),
                       CustomDial("Shimmer", "Shimmer", "Wide stereo chorus lushness", "Chorus", "%", 0.0f, 1.0f, 0.45f),
                       CustomDial("Bass", "Bass", "Warm low-end body", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2383,7 +2985,7 @@ namespace NoxAudio
                 addCustom("Harpsichord", "Keys",
                     "Crisp baroque plucked keyboard — iconic for gothic castles, noble RPG towns, and classical riffs",
                     "Oscillator, Ladder Filter, AD Envelope, ADSR Envelope, Reverb",
-                    { CustomDial("Bright", "Brightness", "Crispness of the plucked harpsichord strings", "Filter", "Hz", 900.0f, 12000.0f, 5800.0f),
+                    { CustomDial("Bright", "Brightness", "Crispness of the plucked harpsichord strings", "Filter", "Hz", 180.0f, 12000.0f, 5800.0f),
                       CustomDial("Quill", "Quill Bite", "Length of the bright plucked attack snap", "Env Decay", "s", 0.04f, 0.6f, 0.16f),
                       CustomDial("Ring", "Ring", "How long the strings ring out", "Decay", "s", 0.25f, 2.5f, 0.95f),
                       CustomDial("Bass", "Bass", "Warm wooden body", "Low Shelf", "dB", -12.0f, 15.0f, 1.0f),
@@ -2391,7 +2993,7 @@ namespace NoxAudio
                     BuildHarpsichord);
 
                 addCustom("Celesta", "Keys",
-                    "Velvety felt-hammer orchestral bell piano — dreamy Ghibli & storybook fairy-tale sparkle for waltzes and hubs",
+                    "Velvety felt-hammer orchestral bell piano — dreamy storybook fairy-tale sparkle for waltzes and hubs",
                     "Oscillator, AD Envelope, Parametric EQ, Chorus, Reverb",
                     { CustomDial("Glow", "Bell Glow", "Soft glassy bell shimmer brightness", "High EQ", "dB", -12.0f, 12.0f, 1.5f),
                       CustomDial("Ring", "Ring", "How long each celesta bar rings out", "Decay", "s", 0.4f, 3.5f, 1.65f),
@@ -2404,7 +3006,7 @@ namespace NoxAudio
                     "Full pipe organ with deep sub pipes and cathedral reverb — huge for epic and dramatic songs",
                     "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
                     { CustomDial("Bass", "Bass", "Boosts the huge low pedal pipes", "Low Shelf", "dB", -12.0f, 18.0f, 4.0f),
-                      CustomDial("Bright", "Brightness", "Opens up the bright upper organ pipes", "Tone", "Hz", 800.0f, 10000.0f, 4500.0f),
+                      CustomDial("Bright", "Brightness", "Opens up the bright upper organ pipes", "Tone", "Hz", 160.0f, 10000.0f, 4500.0f),
                       CustomDial("Swirl", "Swirl", "Gentle rotary chorus motion", "Chorus", "%", 0.0f, 1.0f, 0.25f),
                       CustomDial("Space", "Space", "Cathedral reverb size and loudness", "Reverb", "dB", -40.0f, 0.0f, -8.0f) },
                     BuildChurchOrgan);
@@ -2425,17 +3027,17 @@ namespace NoxAudio
                     "Snappy, groovy analog synth bass with filter punch — great for electronic, synthwave, and funk basslines",
                     "Oscillator, Ladder Filter, AD Envelope, ADSR Envelope, Distortion",
                     { CustomDial("Bass", "Bass", "Boosts deep low-end weight", "Low Shelf", "dB", -6.0f, 18.0f, 5.0f),
-                      CustomDial("Bright", "Brightness", "How bright and snappy each bass pluck gets", "Filter", "Hz", 300.0f, 5000.0f, 1800.0f),
+                      CustomDial("Bright", "Brightness", "How bright and snappy each bass pluck gets", "Filter", "Hz", 140.0f, 5000.0f, 1800.0f),
                       CustomDial("Bite", "Bite", "Adds sharp analog synth growl and resonance", "Resonance", "%", 0.0f, 0.85f, 0.35f),
                       CustomDial("Punch", "Punch", "Length of the snappy filter zap at the start of each note", "Env Decay", "s", 0.04f, 0.8f, 0.22f),
                       CustomDial("Grit", "Grit", "Warm overdrive for extra attitude", "Drive", "dB", 0.0f, 24.0f, 6.0f) },
                     BuildPunchySynthBass);
 
                 addCustom("Studio Electric Bass", "Bass",
-                    "Classic fingered electric bass guitar (FL Studio BooBass vibe) — punchy round groove for indie, rock, pop, and arcade",
+                    "Classic fingered electric bass guitar — punchy round groove for indie, rock, pop, and arcade",
                     "Oscillator, Ladder Filter, AD Envelope, ADSR Envelope, Parametric EQ, Distortion",
                     { CustomDial("Bass", "Bass", "Deep round electric bass low-end", "Low Shelf", "dB", -6.0f, 15.0f, 4.0f),
-                      CustomDial("Tone", "Pickup Tone", "Warm mellow neck pickup (low) to bright finger bite (high)", "Filter", "Hz", 240.0f, 3600.0f, 1250.0f),
+                      CustomDial("Tone", "Pickup Tone", "Warm mellow neck pickup (low) to bright finger bite (high)", "Filter", "Hz", 140.0f, 3600.0f, 1250.0f),
                       CustomDial("Punch", "Finger Punch", "Snap of the finger pluck attack", "Env Decay", "s", 0.02f, 0.35f, 0.11f),
                       CustomDial("Mid", "Growl", "Woody low-mid electric bass presence", "Mid EQ", "dB", -6.0f, 9.0f, 2.0f),
                       CustomDial("Drive", "Amp Warmth", "Subtle tube bass amp overdrive", "Drive", "dB", 0.0f, 18.0f, 1.5f) },
@@ -2445,27 +3047,47 @@ namespace NoxAudio
                     "Warm plucked upright / folk bass with woody finger attack — cozy low end for indie, RPG, and acoustic tracks",
                     "Oscillator, Ladder Filter, AD Envelope, ADSR Envelope, Parametric EQ",
                     { CustomDial("Bass", "Bass", "Deep warm upright bass weight", "Low Shelf", "dB", -6.0f, 15.0f, 3.5f),
-                      CustomDial("Warmth", "Warmth", "Low-pass tone (low = round subby, high = woody acoustic)", "Filter", "Hz", 180.0f, 2400.0f, 720.0f),
+                      CustomDial("Warmth", "Warmth", "Low-pass tone (low = round subby, high = woody acoustic)", "Filter", "Hz", 140.0f, 2400.0f, 720.0f),
                       CustomDial("Pluck", "Pluck", "Length of the woody finger pluck attack", "Attack", "s", 0.02f, 0.25f, 0.075f),
                       CustomDial("Sustain", "Sustain", "How long the plucked bass note rings", "Decay", "s", 0.25f, 2.5f, 0.95f),
                       CustomDial("Body", "Wood Body", "Acoustic wooden resonance warmth", "Mid EQ", "dB", -6.0f, 9.0f, 2.0f) },
                     BuildAcousticBass);
+
+                addCustom("Boom Sub", "Bass",
+                    "Punchy Trap & Hip-Hop sub bass with pitch-envelope kick punch and warm tube saturation",
+                    "Oscillator, AD Envelope, Ladder Filter, ADSR Envelope, Parametric EQ, Distortion",
+                    { CustomDial("Punch", "Punch", "Pitch-drop kick snap at the start of every sub hit", "Pitch Env", "%", 0.0f, 1.0f, 0.55f),
+                      CustomDial("Drive", "Drive", "Warm tube overdrive that makes the sub cut through small speakers", "Drive", "dB", 0.0f, 24.0f, 6.0f),
+                      CustomDial("Tone", "Tone", "Low-pass cutoff from pure sub to gritty harmonic growl", "Filter", "Hz", 120.0f, 3600.0f, 680.0f),
+                      CustomDial("Decay", "Decay", "How long the sub tail booms out", "Decay", "s", 0.25f, 3.5f, 1.4f),
+                      CustomDial("Bass", "Bass", "Deep sub-bass shelf boost", "Low Shelf", "dB", -6.0f, 15.0f, 4.5f) },
+                    BuildBoomSub);
+
+                addCustom("Acid Bass", "Bass",
+                    "Squelchy resonant monophonic acid synth bass — iconic for acid house, electro, and aggressive synth grooves",
+                    "Oscillator, AD Envelope, Ladder Filter, ADSR Envelope, Distortion",
+                    { CustomDial("Cutoff", "Cutoff", "Base resonant filter cutoff frequency", "Filter", "Hz", 140.0f, 8000.0f, 950.0f),
+                      CustomDial("Reso", "Resonance", "Classic liquid acid squelch peak", "Reso", "%", 0.1f, 0.88f, 0.65f),
+                      CustomDial("Env", "Env Decay", "Speed of the snappy acid filter sweep", "Env Decay", "s", 0.04f, 0.8f, 0.22f),
+                      CustomDial("Drive", "Drive", "Aggressive acid overdrive distortion", "Drive", "dB", 0.0f, 24.0f, 8.0f),
+                      CustomDial("Decay", "Decay", "Note volume decay length", "Decay", "s", 0.1f, 1.5f, 0.45f) },
+                    BuildAcidBass);
 
                 // --- Lead ---
                 addCustom("Super Saw Lead", "Lead",
                     "Big, wide modern synth lead built from layered detuned saws — cuts right through a full mix",
                     "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
                     { CustomDial("Bass", "Bass", "Adds lower-body fullness to the lead", "Low Shelf", "dB", -12.0f, 18.0f, 1.5f),
-                      CustomDial("Bright", "Brightness", "Low = warm mellow lead, High = razor-sharp bright synth", "Filter", "Hz", 600.0f, 12000.0f, 5200.0f),
+                      CustomDial("Bright", "Brightness", "Low = warm mellow lead, High = razor-sharp bright synth", "Filter", "Hz", 160.0f, 12000.0f, 5200.0f),
                       CustomDial("Width", "Width", "Thickens and widens the sound across left & right speakers", "Chorus", "%", 0.0f, 1.0f, 0.55f),
                       CustomDial("Tail", "Tail", "How long notes fade out after letting go", "Release", "s", 0.05f, 2.5f, 0.35f),
                       CustomDial("Space", "Space", "Adds lush reverb space behind the melody", "Reverb", "dB", -40.0f, 0.0f, -12.0f) },
                     BuildSuperSawLead);
 
                 addCustom("Pluck Synth", "Lead",
-                    "Crisp modern supersaw pluck with stereo echo (FL Studio Harmless / Sytrus style) — upbeat for arcade & indie pop",
+                    "Crisp modern supersaw pluck with stereo echo — upbeat for arcade & indie pop",
                     "Oscillator, Ladder Filter, AD Envelope, Chorus, Delay, Reverb",
-                    { CustomDial("Bright", "Brightness", "Filter snap peak brightness", "Filter", "Hz", 600.0f, 12000.0f, 5400.0f),
+                    { CustomDial("Bright", "Brightness", "Filter snap peak brightness", "Filter", "Hz", 160.0f, 12000.0f, 5400.0f),
                       CustomDial("Pluck", "Pluck", "Snappy filter pluck decay time", "Env Decay", "s", 0.04f, 0.65f, 0.18f),
                       CustomDial("Width", "Width", "Stereo chorus thickness", "Chorus", "%", 0.0f, 1.0f, 0.48f),
                       CustomDial("Echo", "Echo", "Ping-pong stereo delay level", "Delay", "dB", -60.0f, -4.0f, -15.0f),
@@ -2473,21 +3095,31 @@ namespace NoxAudio
                     BuildPluckSynth);
 
                 addCustom("Chiptune Lead", "Lead",
-                    "Expressive retro-modern vibrato pulse lead — iconic for indie games like Celeste, Undertale, and Shovel Knight",
+                    "Expressive retro-modern vibrato pulse lead — crisp chiptune melody for indie platformers and adventure games",
                     "Oscillator, LFO, Ladder Filter, ADSR Envelope, Delay, Reverb",
-                    { CustomDial("Tone", "Tone", "Warm mellow (low) to crisp chiptune edge (high)", "Filter", "Hz", 600.0f, 12000.0f, 3800.0f),
+                    { CustomDial("Tone", "Tone", "Warm mellow (low) to crisp chiptune edge (high)", "Filter", "Hz", 160.0f, 12000.0f, 3800.0f),
                       CustomDial("Vibrato", "Vibrato", "Expressive retro pitch vibrato depth", "Vibrato", "%", 0.0f, 1.0f, 0.35f),
                       CustomDial("Pulse", "Pulse Width", "Changes harmonic flavor from thin nasal (12%) to hollow square (50%)", "Width", "%", 0.12f, 0.50f, 0.25f),
                       CustomDial("Echo", "Echo", "Stereo echo repeats", "Delay", "dB", -60.0f, -4.0f, -18.0f),
                       CustomDial("Space", "Space", "Room reverb", "Reverb", "dB", -40.0f, 0.0f, -15.0f) },
                     BuildChiptuneLead);
 
+                addCustom("Groove Synth", "Lead",
+                    "Aggressive dual-oscillator EDM and arcade lead with resonant bite and overdrive",
+                    "Oscillator, Ladder Filter, ADSR Envelope, Distortion, Chorus, Reverb",
+                    { CustomDial("Tone", "Tone", "Low-pass cutoff from dark growl to razor EDM lead", "Filter", "Hz", 180.0f, 12000.0f, 6200.0f),
+                      CustomDial("Drive", "Drive", "Aggressive lead overdrive saturation", "Drive", "dB", 0.0f, 24.0f, 7.5f),
+                      CustomDial("Reso", "Resonance", "Sharp resonant filter edge", "Reso", "%", 0.0f, 0.85f, 0.30f),
+                      CustomDial("Width", "Width", "Stereo chorus thickness", "Chorus", "%", 0.0f, 1.0f, 0.60f),
+                      CustomDial("Space", "Space", "Hall reverb tail", "Reverb", "dB", -40.0f, 0.0f, -13.0f) },
+                    BuildGrooveSynth);
+
                 // --- Brass & Wind ---
                 addCustom("Trumpet", "Brass & Wind",
                     "Bold heroic solo fanfare trumpet with expressive brass blare — great for RPG adventures and arcade victories",
                     "Oscillator, Ladder Filter, Biquad Filter, ADSR Envelope, Reverb",
-                    { CustomDial("Bright", "Brightness", "Bold bright horn peak", "Filter", "Hz", 900.0f, 10000.0f, 4400.0f),
-                      CustomDial("Blare", "Blare", "Brassy resonance edge", "Reso", "%", 0.0f, 0.7f, 0.22f),
+                    { CustomDial("Bright", "Brightness", "Bold bright horn peak", "Filter", "Hz", 180.0f, 10000.0f, 4400.0f),
+                      CustomDial("Blare", "Blare", "Brassy resonance edge", "Reso", "%", 0.0f, 0.85f, 0.22f),
                       CustomDial("Attack", "Attack", "How fast the horn swells in", "Attack", "s", 0.01f, 0.45f, 0.055f),
                       CustomDial("Bass", "Bass", "Horn body warmth", "Low Shelf", "dB", -12.0f, 15.0f, 1.5f),
                       CustomDial("Space", "Space", "Concert hall reverb", "Reverb", "dB", -40.0f, 0.0f, -11.0f) },
@@ -2496,17 +3128,17 @@ namespace NoxAudio
                 addCustom("French Horn", "Brass & Wind",
                     "Noble, velvety orchestral horn with golden mellow warmth — magical for storybook RPG waltzes & sunset horizons",
                     "Oscillator, Ladder Filter, Biquad Filter, ADSR Envelope, Reverb",
-                    { CustomDial("Warmth", "Warmth", "Dark velvet (low) to golden heroic glow (high)", "Filter", "Hz", 600.0f, 5500.0f, 1950.0f),
+                    { CustomDial("Warmth", "Warmth", "Dark velvet (low) to golden heroic glow (high)", "Filter", "Hz", 160.0f, 5500.0f, 1950.0f),
                       CustomDial("Swell", "Swell", "How smoothly each noble horn note blooms in", "Attack", "s", 0.02f, 0.65f, 0.11f),
-                      CustomDial("Depth", "Bell Depth", "Warm resonant brass bell depth", "Reso", "%", 0.0f, 0.6f, 0.14f),
+                      CustomDial("Depth", "Bell Depth", "Warm resonant brass bell depth", "Reso", "%", 0.0f, 0.85f, 0.14f),
                       CustomDial("Bass", "Bass", "Rich orchestral horn fullness", "Low Shelf", "dB", -12.0f, 15.0f, 2.5f),
                       CustomDial("Space", "Space", "Concert hall reverb", "Reverb", "dB", -40.0f, 0.0f, -9.5f) },
                     BuildFrenchHorn);
 
                 addCustom("Ocarina", "Brass & Wind",
-                    "Pure, warm clay-vessel wind melody with silky vibrato — nostalgic Zelda-style sky flights with zero harsh hiss",
+                    "Pure, warm clay-vessel wind melody with silky vibrato — nostalgic sky-adventure flute with zero harsh hiss",
                     "Oscillator, LFO, Ladder Filter, ADSR Envelope, Reverb",
-                    { CustomDial("Tone", "Tone", "Warm mellow clay (low) to clear airy vessel (high)", "Filter", "Hz", 600.0f, 8000.0f, 3000.0f),
+                    { CustomDial("Tone", "Tone", "Warm mellow clay (low) to clear airy vessel (high)", "Filter", "Hz", 160.0f, 8000.0f, 3000.0f),
                       CustomDial("Vibrato", "Vibrato", "Gentle expressive pitch sway", "Vibrato", "%", 0.0f, 1.0f, 0.38f),
                       CustomDial("Swell", "Breath In", "Smooth note fade-in time", "Attack", "s", 0.01f, 0.45f, 0.055f),
                       CustomDial("Bass", "Warmth", "Hollow clay chamber warmth", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2514,9 +3146,9 @@ namespace NoxAudio
                     BuildOcarina);
 
                 addCustom("Clarinet", "Brass & Wind",
-                    "Warm, hollow woody odd-harmonic reed — classic cozy RPG village, tavern, and Pixar-style melodies",
+                    "Warm, hollow woody odd-harmonic reed — classic cozy RPG village, tavern, and animated-film melodies",
                     "Oscillator, Ladder Filter, ADSR Envelope, Parametric EQ, Reverb",
-                    { CustomDial("Tone", "Tone", "Dark warm chalumeau (low) to clear woody reed (high)", "Filter", "Hz", 500.0f, 6500.0f, 2200.0f),
+                    { CustomDial("Tone", "Tone", "Dark warm chalumeau (low) to clear woody reed (high)", "Filter", "Hz", 160.0f, 6500.0f, 2200.0f),
                       CustomDial("Swell", "Attack", "Smooth reed fade-in", "Attack", "s", 0.01f, 0.45f, 0.055f),
                       CustomDial("Wood", "Wood Body", "Hollow wooden reed resonance", "Mid EQ", "dB", -6.0f, 9.0f, 2.5f),
                       CustomDial("Bass", "Bass", "Warm lower register fullness", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2528,20 +3160,50 @@ namespace NoxAudio
                     "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
                     { CustomDial("Bass", "Bass", "Adds deep brass weight and fullness", "Low Shelf", "dB", -12.0f, 18.0f, 3.5f),
                       CustomDial("Swell", "Swell", "How slowly the brass blooms open when a note starts", "Attack", "s", 0.02f, 2.5f, 0.22f),
-                      CustomDial("Bright", "Brightness", "How bright and bold the brass horns get at full volume", "Filter", "Hz", 500.0f, 8000.0f, 3000.0f),
-                      CustomDial("Bite", "Bite", "Adds brassy edge and resonance", "Resonance", "%", 0.0f, 0.75f, 0.25f),
+                      CustomDial("Bright", "Brightness", "How bright and bold the brass horns get at full volume", "Filter", "Hz", 160.0f, 8000.0f, 3000.0f),
+                      CustomDial("Bite", "Bite", "Adds brassy edge and resonance", "Resonance", "%", 0.0f, 0.85f, 0.25f),
                       CustomDial("Space", "Space", "Concert hall reverb around the brass", "Reverb", "dB", -40.0f, 0.0f, -10.0f) },
                     BuildWarmBrass);
 
                 addCustom("Accordion", "Brass & Wind",
-                    "Cozy musette-tuned folk accordion with expressive bellows — iconic for Stardew-style towns and JRPG villages",
+                    "Cozy musette-tuned folk accordion with expressive bellows — warm charm for pastoral towns and RPG villages",
                     "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
-                    { CustomDial("Bright", "Brightness", "Reed tone from warm mellow to crisp folk", "Filter", "Hz", 600.0f, 9000.0f, 3400.0f),
+                    { CustomDial("Bright", "Brightness", "Reed tone from warm mellow to crisp folk", "Filter", "Hz", 160.0f, 9000.0f, 3400.0f),
                       CustomDial("Musette", "Musette", "Classic European / folk reed shimmer", "Chorus", "%", 0.0f, 1.0f, 0.48f),
                       CustomDial("Swell", "Bellows", "How gently each note breathes in", "Attack", "s", 0.01f, 0.8f, 0.065f),
                       CustomDial("Bass", "Bass", "Warm reed body fullness", "Low Shelf", "dB", -12.0f, 15.0f, 2.5f),
                       CustomDial("Space", "Space", "Cozy room reverb", "Reverb", "dB", -40.0f, 0.0f, -12.0f) },
                     BuildAccordion);
+
+                addCustom("Wind", "Brass & Wind",
+                    "Expressive breath and wind exciter morphing smoothly from soft airy puff to pure whistled tone",
+                    "Oscillator, Noise, LFO, Biquad Filter, Ladder Filter, ADSR Envelope, Reverb",
+                    { CustomDial("Lips", "Lips", "Morphs from airy breath noise (0%) to pure whistled tone (100%)", "Morph", "%", 0.0f, 1.0f, 0.60f),
+                      CustomDial("Tone", "Tone", "Low-pass warmth from mellow breeze to bright whistle", "Filter", "Hz", 200.0f, 9000.0f, 2800.0f),
+                      CustomDial("Attack", "Attack", "Breath fade-in time", "Attack", "s", 0.01f, 1.2f, 0.12f),
+                      CustomDial("Release", "Release", "Airy breath fade-out tail", "Release", "s", 0.05f, 2.0f, 0.35f),
+                      CustomDial("Space", "Space", "Atmospheric valley reverb", "Reverb", "dB", -40.0f, 0.0f, -10.0f) },
+                    BuildWind);
+
+                addCustom("Kazoo", "Brass & Wind",
+                    "Playful buzzy nasal membrane reed — quirky, expressive, and full of cartoon & indie game charm",
+                    "Oscillator, LFO, Biquad Filter, Ladder Filter, ADSR Envelope, Distortion, Reverb",
+                    { CustomDial("Buzz", "Buzz", "Amount of buzzy nasal membrane vibration", "Buzz", "%", 0.0f, 1.0f, 0.65f),
+                      CustomDial("Tone", "Tone", "Warm mellow hum to bright buzzy kazoo", "Filter", "Hz", 300.0f, 7500.0f, 2600.0f),
+                      CustomDial("Vibrato", "Vibrato", "Playful vocal pitch vibrato", "Vibrato", "%", 0.0f, 1.0f, 0.35f),
+                      CustomDial("Attack", "Attack", "How quickly the membrane starts buzzing", "Attack", "s", 0.005f, 0.3f, 0.025f),
+                      CustomDial("Space", "Space", "Room reverb", "Reverb", "dB", -40.0f, 0.0f, -16.0f) },
+                    BuildKazoo);
+
+                addCustom("Harmonica", "Brass & Wind",
+                    "Expressive bluesy reed harmonica with warm chamber resonance, vibrato, and subtle breath air",
+                    "Oscillator, Noise, LFO, Biquad Filter, Ladder Filter, ADSR Envelope, Reverb",
+                    { CustomDial("Reed", "Reed", "Amount of bluesy brassy reed bite", "Reed", "%", 0.0f, 1.0f, 0.60f),
+                      CustomDial("Tone", "Tone", "Mellow cupped hand (low) to open bright harmonica (high)", "Filter", "Hz", 300.0f, 8500.0f, 3400.0f),
+                      CustomDial("Vibrato", "Vibrato", "Expressive hand/breath vibrato", "Vibrato", "%", 0.0f, 1.0f, 0.42f),
+                      CustomDial("Breath", "Breath", "Subtle airy harmonica reed breath", "Breath", "%", 0.0f, 1.0f, 0.25f),
+                      CustomDial("Space", "Space", "Cozy room reverb", "Reverb", "dB", -40.0f, 0.0f, -12.0f) },
+                    BuildHarmonica);
 
                 addBuiltIn("Flute", "Brass & Wind",
                     "Realistic physical model of a blown flute with controllable breath and vibrato",
@@ -2554,9 +3216,9 @@ namespace NoxAudio
 
                 // --- Pad & Strings ---
                 addCustom("Solo Violin", "Pad & Strings",
-                    "Expressive bowed folk fiddle / solo violin with smooth vibrato and woody resonance — iconic for Stardew & RPG meadows",
+                    "Expressive bowed folk fiddle / solo violin with smooth vibrato and woody resonance — warm charm for pastoral & RPG meadows",
                     "Oscillator, LFO, Ladder Filter, Biquad Filter, ADSR Envelope, Reverb",
-                    { CustomDial("Bright", "Brightness", "Silky bow sheen and clarity", "Filter", "Hz", 900.0f, 9000.0f, 3800.0f),
+                    { CustomDial("Bright", "Brightness", "Silky bow sheen and clarity", "Filter", "Hz", 180.0f, 9000.0f, 3800.0f),
                       CustomDial("Bow", "Bow Swell", "How smoothly each bowed note starts", "Attack", "s", 0.015f, 0.65f, 0.085f),
                       CustomDial("Vibrato", "Vibrato", "Expressive left-hand violin vibrato", "Vibrato", "%", 0.0f, 1.0f, 0.42f),
                       CustomDial("Bass", "Body", "Warm wooden violin body resonance", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2566,7 +3228,7 @@ namespace NoxAudio
                 addCustom("Solo Cello", "Pad & Strings",
                     "Deep, soulful bowed solo cello with warm wooden chest resonance — gorgeous for waltz counter-melodies and cozy RPG themes",
                     "Oscillator, LFO, Ladder Filter, Biquad Filter, ADSR Envelope, Reverb",
-                    { CustomDial("Bright", "Tone", "Dark velvety bow (low) to singing rosin clarity (high)", "Filter", "Hz", 600.0f, 5500.0f, 2200.0f),
+                    { CustomDial("Bright", "Tone", "Dark velvety bow (low) to singing rosin clarity (high)", "Filter", "Hz", 140.0f, 5500.0f, 2200.0f),
                       CustomDial("Bow", "Bow Swell", "How smoothly each bowed note starts", "Attack", "s", 0.02f, 0.75f, 0.11f),
                       CustomDial("Vibrato", "Vibrato", "Warm lyrical cello vibrato", "Vibrato", "%", 0.0f, 1.0f, 0.36f),
                       CustomDial("Bass", "Chest Body", "Deep warm wooden cello resonance", "Low Shelf", "dB", -12.0f, 15.0f, 3.0f),
@@ -2598,10 +3260,20 @@ namespace NoxAudio
                     "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
                     { CustomDial("Bass", "Bass", "Boosts the deep cello and double-bass warmth", "Low Shelf", "dB", -12.0f, 18.0f, 3.0f),
                       CustomDial("Swell", "Swell", "How smoothly the strings fade in", "Attack", "s", 0.05f, 3.0f, 0.65f),
-                      CustomDial("Bright", "Brightness", "Controls the silky high bow sheen", "Filter", "Hz", 600.0f, 7000.0f, 2800.0f),
+                      CustomDial("Bright", "Brightness", "Controls the silky high bow sheen", "Filter", "Hz", 160.0f, 7000.0f, 2800.0f),
                       CustomDial("Width", "Width", "Ensemble chorus width (higher = bigger orchestra)", "Chorus", "%", 0.0f, 1.0f, 0.65f),
                       CustomDial("Space", "Space", "Concert hall reverb", "Reverb", "dB", -40.0f, 0.0f, -7.0f) },
                     BuildWarmStrings);
+
+                addCustom("Supersaw Pad", "Pad & Strings",
+                    "Wide, lush EDM and game trance supersaw pad with detuned 5-voice saw stack, stereo shaper, and huge reverb",
+                    "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Stereo Shaper, Reverb",
+                    { CustomDial("Tone", "Tone", "Filter cutoff peak brightness", "Filter", "Hz", 160.0f, 12000.0f, 4200.0f),
+                      CustomDial("Detune", "Detune", "Supersaw unison detune spread", "Detune", "%", 0.0f, 1.0f, 0.55f),
+                      CustomDial("Swell", "Swell", "How slowly the trance pad blooms in", "Attack", "s", 0.05f, 3.0f, 0.65f),
+                      CustomDial("Width", "Width", "Stereo chorus & Mid/Side stereo spread", "Width", "%", 0.0f, 1.0f, 0.75f),
+                      CustomDial("Space", "Space", "Cathedral reverb tail", "Reverb", "dB", -40.0f, 0.0f, -7.0f) },
+                    BuildSupersawPad);
 
                 addBuiltIn("Soft Pad", "Pad & Strings",
                     "Dreamy analog pad with two detuned saws, sub sine, sweeping filter, chorus and reverb",
@@ -2617,16 +3289,16 @@ namespace NoxAudio
                     "Bouncy, playful plucked orchestral strings — classic for cozy indie games, villages, and upbeat jumps",
                     "Oscillator, Ladder Filter, AD Envelope, Parametric EQ, Reverb",
                     { CustomDial("Pluck", "Ring", "How short and snappy vs resonant each pluck is", "Decay", "s", 0.10f, 0.90f, 0.28f),
-                      CustomDial("Bright", "Brightness", "Crisp finger pluck attack", "Filter", "Hz", 600.0f, 8000.0f, 2800.0f),
+                      CustomDial("Bright", "Brightness", "Crisp finger pluck attack", "Filter", "Hz", 160.0f, 8000.0f, 2800.0f),
                       CustomDial("Body", "Wood Body", "Acoustic violin/cello body warmth", "Mid EQ", "dB", -6.0f, 9.0f, 3.0f),
                       CustomDial("Bass", "Bass", "Cello low-end fullness", "Low Shelf", "dB", -12.0f, 15.0f, 2.5f),
                       CustomDial("Space", "Space", "Concert room reverb", "Reverb", "dB", -40.0f, 0.0f, -13.0f) },
                     BuildPizzicatoStrings);
 
                 addCustom("Studio Banjo", "Pluck & Bell",
-                    "Bright, twangy wooden folk banjo with drum-head snap — pure sunny Stardew Valley farm energy",
+                    "Bright, twangy wooden folk banjo with drum-head snap — pure sunny countryside farm energy",
                     "Oscillator, Ladder Filter, Biquad Filter, AD Envelope, Reverb",
-                    { CustomDial("Twang", "Twang", "Bright metallic banjo pick snap", "Filter", "Hz", 900.0f, 9500.0f, 4400.0f),
+                    { CustomDial("Twang", "Twang", "Bright metallic banjo pick snap", "Filter", "Hz", 180.0f, 9500.0f, 4400.0f),
                       CustomDial("Snap", "Snap", "Filter pluck decay speed", "Env Decay", "s", 0.04f, 0.45f, 0.16f),
                       CustomDial("Ring", "Ring", "How long the banjo string rings", "Decay", "s", 0.15f, 1.5f, 0.55f),
                       CustomDial("Bass", "Bass", "Wooden rim body", "Low Shelf", "dB", -12.0f, 15.0f, 0.5f),
@@ -2634,9 +3306,9 @@ namespace NoxAudio
                     BuildBanjo);
 
                 addCustom("Koto", "Pluck & Bell",
-                    "Crisp East-Asian silk-string pluck with pitch-snap attack (FL Studio Sakura vibe) — magical for JRPGs",
+                    "Crisp East-Asian silk-string pluck with pitch-snap attack — magical for RPGs and folk melodies",
                     "Oscillator, Ladder Filter, AD Envelope, Parametric EQ, Reverb",
-                    { CustomDial("Bright", "Brightness", "Crispness of the silk-string pick", "Filter", "Hz", 900.0f, 10000.0f, 4800.0f),
+                    { CustomDial("Bright", "Brightness", "Crispness of the silk-string pick", "Filter", "Hz", 180.0f, 10000.0f, 4800.0f),
                       CustomDial("Ring", "Ring", "How long the plucked string rings", "Decay", "s", 0.25f, 3.0f, 1.25f),
                       CustomDial("Snap", "Pitch Snap", "Signature silk-string pitch bend on pluck", "Bend", "%", 0.0f, 1.0f, 0.45f),
                       CustomDial("Bass", "Bass", "Hollow paulownia body warmth", "Low Shelf", "dB", -12.0f, 15.0f, 1.5f),
@@ -2646,7 +3318,7 @@ namespace NoxAudio
                 addCustom("Studio Kalimba", "Pluck & Bell",
                     "Warm hollow African thumb-piano with woody resonance and soft metallic tine — beloved in cozy indie games",
                     "Oscillator, Ladder Filter, AD Envelope, Parametric EQ, Reverb",
-                    { CustomDial("Warmth", "Warmth", "Hollow gourd tone brightness", "Filter", "Hz", 600.0f, 9000.0f, 3600.0f),
+                    { CustomDial("Warmth", "Warmth", "Hollow gourd tone brightness", "Filter", "Hz", 160.0f, 9000.0f, 3600.0f),
                       CustomDial("Tine", "Metal Tine", "Amount of glassy metallic thumb-tine ping", "Tine", "%", 0.0f, 1.0f, 0.45f),
                       CustomDial("Ring", "Ring", "How long each thumb tine rings", "Decay", "s", 0.20f, 2.5f, 0.85f),
                       CustomDial("Bass", "Gourd Body", "Warm hollow wooden resonance", "Low Shelf", "dB", -12.0f, 15.0f, 2.5f),
@@ -2665,7 +3337,7 @@ namespace NoxAudio
                 addCustom("Studio Marimba", "Pluck & Bell",
                     "Warm rosewood concert marimba with woody mallet knock — playful for cozy games, melodies, and bouncy rhythms",
                     "Oscillator, Noise, Ladder Filter, AD Envelope, Reverb",
-                    { CustomDial("Warmth", "Warmth", "Rosewood tone from mellow hollow to crisp bright", "Filter", "Hz", 400.0f, 8000.0f, 2600.0f),
+                    { CustomDial("Warmth", "Warmth", "Rosewood tone from mellow hollow to crisp bright", "Filter", "Hz", 160.0f, 8000.0f, 2600.0f),
                       CustomDial("Wood", "Mallet", "Amount of soft woody mallet strike click", "Knock", "%", 0.0f, 1.0f, 0.45f),
                       CustomDial("Ring", "Ring", "How long each wooden bar resonates", "Decay", "s", 0.15f, 2.0f, 0.55f),
                       CustomDial("Bass", "Bass", "Warm hollow resonator body", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2675,7 +3347,7 @@ namespace NoxAudio
                 addCustom("Celtic Harp", "Pluck & Bell",
                     "Golden plucked fantasy/folk harp with shimmering arpeggios — magical for RPG villages and sky flights",
                     "Oscillator, Ladder Filter, AD Envelope, Chorus, Reverb",
-                    { CustomDial("Bright", "Brightness", "Crispness of the plucked harp strings", "Filter", "Hz", 700.0f, 10000.0f, 4400.0f),
+                    { CustomDial("Bright", "Brightness", "Crispness of the plucked harp strings", "Filter", "Hz", 160.0f, 10000.0f, 4400.0f),
                       CustomDial("Ring", "Ring", "How long the harp strings ring out", "Decay", "s", 0.4f, 4.5f, 1.9f),
                       CustomDial("Shimmer", "Shimmer", "Gentle stereo chorus sparkle", "Chorus", "%", 0.0f, 1.0f, 0.30f),
                       CustomDial("Bass", "Bass", "Warm wooden harp soundboard body", "Low Shelf", "dB", -12.0f, 15.0f, 2.0f),
@@ -2683,7 +3355,7 @@ namespace NoxAudio
                     BuildCelticHarp);
 
                 addCustom("Crystal Chime", "Pluck & Bell",
-                    "Sparkling 90s digital crystal bell with stereo echo and shimmering reverb — signature PS1 sparkle!",
+                    "Sparkling 90s digital crystal bell with stereo echo and shimmering reverb — signature retro console sparkle!",
                     "Oscillator, AD Envelope, Parametric EQ, Chorus, Delay, Reverb",
                     { CustomDial("Sparkle", "Sparkle", "Boosts glassy high shimmer and crystal shine", "High EQ", "dB", -12.0f, 15.0f, 4.0f),
                       CustomDial("Ring", "Ring", "How long the crystal chimes ring out", "Decay", "s", 0.4f, 5.0f, 2.4f),
@@ -2696,7 +3368,7 @@ namespace NoxAudio
                     "Warm plucked acoustic guitar / harp string with snappy attack and woody body",
                     "Oscillator, Ladder Filter, AD Envelope, Parametric EQ, Reverb",
                     { CustomDial("Bass", "Bass", "Woody acoustic body warmth", "Low Shelf", "dB", -12.0f, 18.0f, 2.5f),
-                      CustomDial("Bright", "Brightness", "Crispness of the plucked string", "Filter", "Hz", 600.0f, 9000.0f, 3800.0f),
+                      CustomDial("Bright", "Brightness", "Crispness of the plucked string", "Filter", "Hz", 160.0f, 9000.0f, 3800.0f),
                       CustomDial("Ring", "Ring", "How long the plucked string rings", "Decay", "s", 0.15f, 3.5f, 1.1f),
                       CustomDial("Space", "Space", "Warm room reverb", "Reverb", "dB", -40.0f, 0.0f, -14.0f) },
                     BuildAcousticPluck);
@@ -2704,7 +3376,7 @@ namespace NoxAudio
                 addCustom("Studio Nylon Guitar", "Pluck & Bell",
                     "Warm classical fingerpicked nylon-string acoustic guitar with rich sound-hole resonance — timeless for RPG villages & cozy waltzes",
                     "Oscillator, Ladder Filter, Biquad Filter, AD Envelope, Parametric EQ, Reverb",
-                    { CustomDial("Warmth", "Warmth", "Silky mellow nylon (low) to crisp fingerpicked tone (high)", "Filter", "Hz", 600.0f, 6500.0f, 2400.0f),
+                    { CustomDial("Warmth", "Warmth", "Silky mellow nylon (low) to crisp fingerpicked tone (high)", "Filter", "Hz", 160.0f, 6500.0f, 2400.0f),
                       CustomDial("Pluck", "Pluck Snap", "Length of the finger-pluck brightness transient", "Env Decay", "s", 0.03f, 0.45f, 0.14f),
                       CustomDial("Ring", "Ring", "How long the classical nylon strings ring", "Decay", "s", 0.25f, 3.2f, 1.35f),
                       CustomDial("Bass", "Wood Body", "Warm hollow sound-hole body resonance", "Low Shelf", "dB", -12.0f, 15.0f, 2.5f),
@@ -2746,6 +3418,26 @@ namespace NoxAudio
                       CustomDial("Space", "Space", "Reverb wash level", "Reverb", "dB", -40.0f, 0.0f, -10.0f) },
                     BuildNoiseSweep);
 
+                addCustom("Pulse", "Synth",
+                    "Raw variable-width analog pulse wave synth with sub octave and warm overdrive",
+                    "Oscillator, Ladder Filter, ADSR Envelope, Distortion",
+                    { CustomDial("Width", "Pulse Width", "Duty cycle from thin nasal pulse (8%) to hollow square (50%)", "Width", "%", 0.08f, 0.50f, 0.25f),
+                      CustomDial("Tone", "Tone", "Low-pass filter cutoff frequency", "Filter", "Hz", 140.0f, 12000.0f, 4200.0f),
+                      CustomDial("Sub", "Sub Octave", "Blends in a deep sine sub-octave oscillator", "Sub", "%", 0.0f, 1.0f, 0.35f),
+                      CustomDial("Drive", "Drive", "Warm tube saturation drive", "Drive", "dB", 0.0f, 24.0f, 4.0f),
+                      CustomDial("Release", "Release", "Note fade-out tail length", "Release", "s", 0.03f, 2.5f, 0.22f) },
+                    BuildPulse);
+
+                addCustom("Wave", "Synth",
+                    "Morphing smooth wavetable synth blending seamlessly from pure Sine to Triangle to Saw",
+                    "Oscillator, Ladder Filter, ADSR Envelope, Chorus, Reverb",
+                    { CustomDial("Morph", "Morph", "Blends waveform from Sine (0%) -> Triangle (50%) -> Saw (100%)", "Morph", "%", 0.0f, 1.0f, 0.45f),
+                      CustomDial("Tone", "Tone", "Low-pass filter cutoff frequency", "Filter", "Hz", 140.0f, 12000.0f, 4800.0f),
+                      CustomDial("Detune", "Detune", "Unison detune and stereo chorus shimmer", "Detune", "%", 0.0f, 1.0f, 0.35f),
+                      CustomDial("Attack", "Attack", "Fade-in attack time", "Attack", "s", 0.005f, 1.5f, 0.04f),
+                      CustomDial("Space", "Space", "Room reverb tail", "Reverb", "dB", -40.0f, 0.0f, -12.0f) },
+                    BuildWave);
+
                 // --- Retro Chip ---
                 addBuiltIn("Square Lead", "Retro",
                     "Classic 8-bit square wave lead — punchy retro chiptune sound",
@@ -2754,10 +3446,20 @@ namespace NoxAudio
                     "Classic 8-bit 25% pulse wave — bright, nasal chiptune arpeggios and harmonies",
                     "Oscillator, ADSR Envelope", chipAdsr());
                 addBuiltIn("Triangle Bass", "Retro",
-                    "Classic NES-style triangle wave bass (turn up Bass dial for modern sub weight!)",
+                    "Classic 8-bit chiptune triangle wave bass (turn up Bass dial for modern sub weight!)",
                     "Oscillator, ADSR Envelope", chipAdsr());
 
                 // --- Drums ---
+                addCustom("Breakbeat", "Drums",
+                    "Heavy punchy break-kick, tom, and snare drum synth playable across Steps and the Piano Roll",
+                    "Oscillator, Noise, AD Envelope, Ladder Filter, Distortion, Reverb",
+                    { CustomDial("Punch", "Punch", "Low-end pitch-drop punch and body weight", "Punch", "%", 0.0f, 1.0f, 0.65f),
+                      CustomDial("Snap", "Snap", "Crisp breakbeat snare and transient snap", "Snap", "%", 0.0f, 1.0f, 0.55f),
+                      CustomDial("Tone", "Tone", "Brightness of the crisp drum snap", "Filter", "Hz", 180.0f, 10000.0f, 3200.0f),
+                      CustomDial("Drive", "Drive", "Punchy drum bus overdrive saturation", "Drive", "dB", 0.0f, 24.0f, 5.0f),
+                      CustomDial("Room", "Room", "Tight breakbeat room ambience", "Reverb", "dB", -40.0f, 0.0f, -16.0f) },
+                    BuildBreakbeat);
+
                 InstrumentEntry drums;
                 drums.Info.Name = kChipDrumKit;
                 drums.Info.Category = "Drums";
@@ -2821,7 +3523,7 @@ namespace NoxAudio
             return "\"" + std::string(name.begin(), name.end()) + "\"";
         }
 
-        // Decodes a PlayStation 1 SPU ADPCM (.vag) sample file (48-byte VAGp header + 16-byte blocks of 28 samples).
+        // Decodes a 32-bit console SPU ADPCM (.vag) sample file (48-byte VAGp header + 16-byte blocks of 28 samples).
         Ref<AudioClip> DecodeVagFile(const std::filesystem::path& path, bool& outHasLoop, float& outLoopStartSec)
         {
             outHasLoop = false;

@@ -109,6 +109,32 @@ namespace NoxAudio
                 { P("Wet", kSilenceDb, 12.0f, 0.0f, "dB"), P("Dry", kSilenceDb, 12.0f, kSilenceDb, "dB"), Toggle("HRTF", false) });
             set(AudioEffectType::AutoPan, "Auto-Pan", "Moves the sound (its two sides together) left and right.",
                 { P("Rate", 0.01f, 10.0f, 1.2f, "Hz", true), P("Depth", 0.0f, 1.0f, 0.75f), P("Phase", 0.0f, 1.0f, 0.0f) });
+            set(AudioEffectType::Butter, "Butter", "Warm analog tape saturation, soft-knee glue compression, and silky analog tone.",
+                { P("Warmth", 0.0f, 1.0f, 0.55f), P("Glue", 0.0f, 1.0f, 0.45f),
+                  P("Tone", 800.0f, 16000.0f, 7500.0f, "Hz", true), P("Mix", 0.0f, 1.0f, 0.85f),
+                  P("Output", -12.0f, 6.0f, 0.0f, "dB") });
+            set(AudioEffectType::Stutter, "Stutter", "BPM-synced rhythmic gate and beat-repeat slicer.",
+                { Choice("Division", { "1/2", "1/4", "1/8", "1/16", "1/32" }, 2),
+                  P("Gate", 0.05f, 1.0f, 0.55f), P("Repeat", 0.0f, 1.0f, 0.65f),
+                  P("Mix", 0.0f, 1.0f, 0.80f), P("BPM", 40.0f, 240.0f, 120.0f, "BPM") });
+            set(AudioEffectType::Maximizer, "Maximizer", "Multiband warmth, punch, and air exciter with soft-clip maximizer.",
+                { P("Amount", 0.0f, 1.0f, 0.55f), Choice("Preset", { "A Warm", "B Bright", "C Punch", "D Huge" }, 0),
+                  P("Mix", 0.0f, 1.0f, 1.0f), P("Output", -12.0f, 6.0f, 0.0f, "dB") });
+            set(AudioEffectType::TapeStop, "Tape Stop", "Vinyl and tape pitch-down brake, half-speed slicer, and rhythmic pitch dip.",
+                { Choice("Mode", { "Half Speed", "Tape Brake", "Vinyl Dip" }, 0), P("Rate", 0.25f, 4.0f, 1.0f, "Hz", true),
+                  P("Depth", 0.0f, 1.0f, 0.75f), P("Mix", 0.0f, 1.0f, 0.85f) });
+            set(AudioEffectType::StereoShaper, "Stereo Shaper", "Mid/Side stereo width, Haas micro-delay spread, and balance enhancer.",
+                { P("Width", 0.0f, 2.0f, 1.35f), P("Spread", 0.0f, 25.0f, 6.0f, "ms"),
+                  P("Balance", -1.0f, 1.0f, 0.0f), P("Mix", 0.0f, 1.0f, 1.0f) });
+            set(AudioEffectType::Transient, "Transient", "Transient processor that boosts or softens attack punch and sustain body.",
+                { P("Attack", -1.0f, 1.0f, 0.55f), P("Sustain", -1.0f, 1.0f, 0.0f),
+                  P("Mix", 0.0f, 1.0f, 1.0f), P("Output", -12.0f, 6.0f, 0.0f, "dB") });
+            set(AudioEffectType::Formant, "Formant", "Talking vowel formant filter morphing across A-E-I-O-U.",
+                { P("Vowel", 0.0f, 4.0f, 1.5f), P("Resonance", 1.0f, 12.0f, 5.0f),
+                  P("Mix", 0.0f, 1.0f, 0.75f), P("Output", -12.0f, 6.0f, 0.0f, "dB") });
+            set(AudioEffectType::Tremolo, "Tremolo", "BPM-synced rhythmic amplitude chop with selectable wave shape and stereo phase spread.",
+                { P("Rate", 0.25f, 16.0f, 4.0f, "Hz", true), P("Depth", 0.0f, 1.0f, 0.70f),
+                  Choice("Shape", { "Sine", "Triangle", "Square", "Ramp" }, 0), P("Spread", 0.0f, 1.0f, 0.0f) });
             return infos;
         }
 
@@ -1369,6 +1395,788 @@ namespace NoxAudio
             double m_Position = 0.0;
             GainRamp m_Depth;
         };
+
+        class ButterEffect final : public AudioEffect
+        {
+            enum { Warmth, Glue, Tone, Mix, Output };
+
+        public:
+            explicit ButterEffect(float sampleRate) : AudioEffect(AudioEffectType::Butter, sampleRate)
+            {
+                m_Dc[0].Prepare(sampleRate);
+                m_Dc[1].Prepare(sampleRate);
+            }
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const float warmth = std::clamp(Value(Warmth), 0.0f, 1.0f);
+                const float glue = std::clamp(Value(Glue), 0.0f, 1.0f);
+                const float k = m_Started ? BlockSmoothing(frames, m_SampleRate) : 1.0f;
+                bool bodyChanged = !m_Started;
+                bodyChanged |= SmoothTowards(m_Warmth, warmth, k, false);
+                SmoothTowards(m_ToneHz, std::clamp(Value(Tone), 800.0f, std::min(16000.0f, m_SampleRate * 0.45f)), k, true);
+                m_Started = true;
+
+                if (bodyChanged)
+                {
+                    const float bodyDb = m_Warmth * 2.4f;
+                    m_Body[0].Set(BiquadType::LowShelf, 145.0f, 0.707f, bodyDb, m_SampleRate);
+                    m_Body[1].B0 = m_Body[0].B0; m_Body[1].B1 = m_Body[0].B1; m_Body[1].B2 = m_Body[0].B2;
+                    m_Body[1].A1 = m_Body[0].A1; m_Body[1].A2 = m_Body[0].A2;
+                }
+                m_ToneFilter[0].Set(m_ToneHz, m_SampleRate);
+                m_ToneFilter[1].G = m_ToneFilter[0].G;
+
+                const float preDrive = 1.0f + m_Warmth * 3.6f;
+                const float bias = m_Warmth * 0.16f;
+                const float dcBias = std::tanh(bias);
+                const float satNorm = 1.0f / std::max(0.55f, std::tanh(preDrive));
+
+                const float threshold = -22.0f * glue;
+                const float ratio = 1.0f + 3.5f * glue;
+                constexpr float kKnee = 12.0f;
+                const float attack = SmoothingCoefficient(0.012f, m_SampleRate);
+                const float release = SmoothingCoefficient(0.14f, m_SampleRate);
+                const float rmsCoeff = SmoothingCoefficient(0.015f, m_SampleRate);
+                const float autoMakeup = DbToLinear(glue * 5.2f);
+
+                float mix, output;
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+                const float outStep = m_Output.Begin(Value(Output), output, frames);
+
+                float deepest = 0.0f;
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    mix += mixStep;
+                    output += outStep;
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+
+                    // Warm body low-shelf + asymmetric tape saturation (2nd & 3rd harmonics) + DC block.
+                    float l = m_Body[0].Process(dryL);
+                    float r = m_Body[1].Process(dryR);
+                    if (m_Warmth > 1e-4f)
+                    {
+                        l = m_Dc[0].Process((std::tanh(l * preDrive + bias) - dcBias) * satNorm);
+                        r = m_Dc[1].Process((std::tanh(r * preDrive + bias) - dcBias) * satNorm);
+                    }
+
+                    // Smooth RMS soft-knee glue compression with automatic makeup gain.
+                    if (glue > 1e-4f)
+                    {
+                        const float peak = std::max(std::fabs(l), std::fabs(r));
+                        m_Power = rmsCoeff * m_Power + (1.0f - rmsCoeff) * peak * peak;
+                        const float x = LinearToDb(std::sqrt(m_Power));
+                        const float reduction = CompressorEffect::GainComputer(x, threshold, ratio, kKnee) - x;
+                        const float coeff = reduction < m_Envelope ? attack : release;
+                        m_Envelope = coeff * m_Envelope + (1.0f - coeff) * reduction;
+                        deepest = std::min(deepest, m_Envelope);
+                        const float compGain = DbToLinear(m_Envelope) * autoMakeup;
+                        l *= compGain;
+                        r *= compGain;
+                    }
+                    else
+                    {
+                        m_Envelope *= release;
+                    }
+
+                    // Silky analog high-frequency roll-off + gentle soft-clip ceiling.
+                    l = std::tanh(m_ToneFilter[0].Process(l) * 0.9f) / 0.9f;
+                    r = std::tanh(m_ToneFilter[1].Process(r) * 0.9f) / 0.9f;
+
+                    left[n] = (dryL * (1.0f - mix) + l * mix) * output;
+                    right[n] = (dryR * (1.0f - mix) + r * mix) * output;
+                }
+                m_GainReduction.store(-deepest, std::memory_order_relaxed);
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_Warmth = 0.55f;
+                m_ToneHz = 7500.0f;
+                m_Body[0] = {};
+                m_Body[1] = {};
+                m_ToneFilter[0] = {};
+                m_ToneFilter[1] = {};
+                m_Mix = {};
+                m_Output = {};
+            }
+
+            void Reset() override
+            {
+                m_Body[0].Reset();
+                m_Body[1].Reset();
+                m_Dc[0].Reset();
+                m_Dc[1].Reset();
+                m_ToneFilter[0].Reset();
+                m_ToneFilter[1].Reset();
+                m_Envelope = 0.0f;
+                m_Power = 0.0f;
+            }
+
+        private:
+            Biquad m_Body[2];
+            DcBlocker m_Dc[2];
+            OnePoleLowPass m_ToneFilter[2];
+            float m_Warmth = 0.55f;
+            float m_ToneHz = 7500.0f;
+            float m_Envelope = 0.0f;
+            float m_Power = 0.0f;
+            bool m_Started = false;
+            GainRamp m_Mix, m_Output;
+        };
+
+        class StutterEffect final : public AudioEffect
+        {
+            enum { Division, Gate, Repeat, Mix, BPM };
+
+        public:
+            explicit StutterEffect(float sampleRate) : AudioEffect(AudioEffectType::Stutter, sampleRate)
+            {
+                // Enough for a 1/2-note slice at 40 BPM (2 beats * 1.5 s = 3.0 s).
+                const size_t capacity = static_cast<size_t>(std::ceil(3.1 * static_cast<double>(sampleRate))) + 16;
+                m_CaptureL.assign(capacity, 0.0f);
+                m_CaptureR.assign(capacity, 0.0f);
+            }
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                static constexpr double kDivBeats[5] = { 2.0, 1.0, 0.5, 0.25, 0.125 };
+                const int divIdx = std::clamp(static_cast<int>(std::lround(Value(Division))), 0, 4);
+                const double divBeats = kDivBeats[divIdx];
+                const double bpm = std::clamp(static_cast<double>(Value(BPM)), 40.0, 240.0);
+                const double beatSamples = (60.0 / bpm) * static_cast<double>(m_SampleRate);
+                const double periodBeats = std::max(1.0, divBeats * 2.0);
+                const uint64_t sliceLen = std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(divBeats * beatSamples)), 16, m_CaptureL.size());
+                const uint64_t periodLen = std::max<uint64_t>(sliceLen, static_cast<uint64_t>(std::llround(periodBeats * beatSamples)));
+
+                const float gate = std::clamp(Value(Gate), 0.05f, 1.0f);
+                const float gateSamples = gate * static_cast<float>(sliceLen);
+                const float fadeSamples = std::min(static_cast<float>(sliceLen) * 0.25f, std::max(1.0f, 0.003f * m_SampleRate));
+
+                float repeat, mix;
+                const float repeatStep = m_Repeat.BeginLinear(std::clamp(Value(Repeat), 0.0f, 1.0f), repeat, frames);
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    repeat += repeatStep;
+                    mix += mixStep;
+
+                    const float inL = left[n];
+                    const float inR = right[n];
+
+                    const uint64_t posInPeriod = m_SampleCounter % periodLen;
+                    const uint64_t posInSlice = posInPeriod % sliceLen;
+                    float repL = inL, repR = inR;
+                    if (posInPeriod < sliceLen)
+                    {
+                        m_CaptureL[static_cast<size_t>(posInSlice)] = inL;
+                        m_CaptureR[static_cast<size_t>(posInSlice)] = inR;
+                    }
+                    else
+                    {
+                        repL = m_CaptureL[static_cast<size_t>(posInSlice)];
+                        repR = m_CaptureR[static_cast<size_t>(posInSlice)];
+                    }
+
+                    const float sigL = inL * (1.0f - repeat) + repL * repeat;
+                    const float sigR = inR * (1.0f - repeat) + repR * repeat;
+
+                    float env = 1.0f;
+                    if (gate < 0.999f || repeat > 0.01f)
+                    {
+                        const float pos = static_cast<float>(posInSlice);
+                        if (pos >= gateSamples)
+                        {
+                            env = 0.0f;
+                        }
+                        else
+                        {
+                            if (pos < fadeSamples)
+                            {
+                                const float t = pos / fadeSamples;
+                                env *= t * t * (3.0f - 2.0f * t);
+                            }
+                            const float rem = gateSamples - pos;
+                            if (rem < fadeSamples)
+                            {
+                                const float t = rem / fadeSamples;
+                                env *= t * t * (3.0f - 2.0f * t);
+                            }
+                        }
+                    }
+
+                    left[n] = inL * (1.0f - mix) + sigL * env * mix;
+                    right[n] = inR * (1.0f - mix) + sigR * env * mix;
+                    ++m_SampleCounter;
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Repeat = {};
+                m_Mix = {};
+            }
+
+            void Reset() override
+            {
+                std::fill(m_CaptureL.begin(), m_CaptureL.end(), 0.0f);
+                std::fill(m_CaptureR.begin(), m_CaptureR.end(), 0.0f);
+                m_SampleCounter = 0;
+            }
+
+        private:
+            std::vector<float> m_CaptureL;
+            std::vector<float> m_CaptureR;
+            uint64_t m_SampleCounter = 0;
+            GainRamp m_Repeat, m_Mix;
+        };
+
+        class MaximizerEffect final : public AudioEffect
+        {
+            enum { Amount, Preset, Mix, Output };
+
+            struct PresetCurve
+            {
+                float LowFreq, LowDb;
+                float MidFreq, MidQ, MidDb;
+                float HighFreq, HighDb;
+                float Drive;
+                float Exciter;
+            };
+
+        public:
+            explicit MaximizerEffect(float sampleRate) : AudioEffect(AudioEffectType::Maximizer, sampleRate)
+            {
+                m_Dc[0].Prepare(sampleRate);
+                m_Dc[1].Prepare(sampleRate);
+            }
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                static constexpr PresetCurve kPresets[4] = {
+                    // A Warm: rich low-end warmth, smooth mids, silky air
+                    { 130.0f, 4.5f, 1400.0f, 0.85f, 1.6f, 8000.0f, 2.4f, 2.4f, 0.25f },
+                    // B Bright: crisp presence and sparkling top-end exciter
+                    { 120.0f, 2.0f, 2800.0f, 1.0f,  3.2f, 8500.0f, 5.2f, 2.2f, 0.45f },
+                    // C Punch: tight forward mid punch and energetic maximizer
+                    { 140.0f, 3.6f, 1800.0f, 1.1f,  4.0f, 7500.0f, 3.0f, 3.0f, 0.35f },
+                    // D Huge: bold smile curve with thick sub warmth and wide air
+                    { 115.0f, 5.8f, 2200.0f, 0.8f,  2.6f, 9000.0f, 4.6f, 3.4f, 0.42f }
+                };
+
+                const int preset = std::clamp(static_cast<int>(std::lround(Value(Preset))), 0, 3);
+                const float targetAmt = std::clamp(Value(Amount), 0.0f, 1.0f);
+                const float k = m_Started ? BlockSmoothing(frames, m_SampleRate) : 1.0f;
+                bool changed = !m_Started || preset != m_Preset;
+                changed |= SmoothTowards(m_Amount, targetAmt, k, false);
+                m_Preset = preset;
+                m_Started = true;
+
+                const PresetCurve& c = kPresets[m_Preset];
+                if (changed)
+                {
+                    for (uint32_t ch = 0; ch < 2; ++ch)
+                    {
+                        m_Low[ch].Set(BiquadType::LowShelf, c.LowFreq, 0.707f, c.LowDb * m_Amount, m_SampleRate);
+                        m_Mid[ch].Set(BiquadType::Peak, c.MidFreq, c.MidQ, c.MidDb * m_Amount, m_SampleRate);
+                        m_High[ch].Set(BiquadType::HighShelf, c.HighFreq, 0.707f, c.HighDb * m_Amount, m_SampleRate);
+                        m_AirSplit[ch].Set(BiquadType::HighPass, 3200.0f, 0.707f, 0.0f, m_SampleRate);
+                    }
+                }
+
+                const float drive = 1.0f + m_Amount * c.Drive;
+                const float makeup = 1.0f / std::max(0.65f, std::tanh(drive * 0.82f));
+                const float exciterMix = m_Amount * c.Exciter;
+                const float bias = m_Amount * 0.08f;
+                const float dcBias = std::tanh(bias);
+
+                float mix, output;
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+                const float outStep = m_Output.Begin(Value(Output), output, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    mix += mixStep;
+                    output += outStep;
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+
+                    float l = m_High[0].Process(m_Mid[0].Process(m_Low[0].Process(dryL)));
+                    float r = m_High[1].Process(m_Mid[1].Process(m_Low[1].Process(dryR)));
+
+                    if (exciterMix > 1e-4f)
+                    {
+                        const float airL = m_AirSplit[0].Process(l);
+                        const float airR = m_AirSplit[1].Process(r);
+                        l += (std::tanh(airL * 2.2f) - airL * 0.5f) * exciterMix;
+                        r += (std::tanh(airR * 2.2f) - airR * 0.5f) * exciterMix;
+                    }
+
+                    if (m_Amount > 1e-4f)
+                    {
+                        l = m_Dc[0].Process((std::tanh(l * drive + bias) - dcBias) * makeup * 0.92f);
+                        r = m_Dc[1].Process((std::tanh(r * drive + bias) - dcBias) * makeup * 0.92f);
+                    }
+
+                    left[n] = (dryL * (1.0f - mix) + l * mix) * output;
+                    right[n] = (dryR * (1.0f - mix) + r * mix) * output;
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_Preset = 0;
+                m_Amount = 0.55f;
+                m_Mix = {};
+                m_Output = {};
+            }
+
+            void Reset() override
+            {
+                for (uint32_t ch = 0; ch < 2; ++ch)
+                {
+                    m_Low[ch].Reset();
+                    m_Mid[ch].Reset();
+                    m_High[ch].Reset();
+                    m_AirSplit[ch].Reset();
+                    m_Dc[ch].Reset();
+                }
+            }
+
+        private:
+            Biquad m_Low[2], m_Mid[2], m_High[2], m_AirSplit[2];
+            DcBlocker m_Dc[2];
+            int m_Preset = 0;
+            float m_Amount = 0.55f;
+            bool m_Started = false;
+            GainRamp m_Mix, m_Output;
+        };
+
+        class TapeStopEffect final : public AudioEffect
+        {
+            enum { Mode, Rate, Depth, Mix };
+
+        public:
+            explicit TapeStopEffect(float sampleRate) : AudioEffect(AudioEffectType::TapeStop, sampleRate)
+            {
+                // 4.2 seconds covers 0.25 Hz cycles safely across all modes without allocation.
+                const uint32_t cap = static_cast<uint32_t>(std::ceil(4.2f * sampleRate)) + 16;
+                m_Delay[0].Resize(cap);
+                m_Delay[1].Resize(cap);
+            }
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const int mode = std::clamp(static_cast<int>(std::lround(Value(Mode))), 0, 2);
+                const float rate = std::clamp(Value(Rate), 0.25f, 4.0f);
+                const double phaseStep = static_cast<double>(rate) / static_cast<double>(m_SampleRate);
+                const float cycleSamples = m_SampleRate / rate;
+                const float maxDelay = static_cast<float>(m_Delay[0].MaxDelay());
+
+                float depth, mix;
+                const float depthStep = m_Depth.BeginLinear(std::clamp(Value(Depth), 0.0f, 1.0f), depth, frames);
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    depth += depthStep;
+                    mix += mixStep;
+
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+                    m_Delay[0].Push(dryL);
+                    m_Delay[1].Push(dryR);
+
+                    const float p = static_cast<float>(m_Phase);
+                    float wetL = dryL, wetR = dryR;
+
+                    if (mode == 2) // Vinyl Dip: smooth click-free raised-cosine pitch dip & recovery
+                    {
+                        const float maxDip = std::min(maxDelay - 2.0f, std::min(0.18f * m_SampleRate, cycleSamples * 0.22f));
+                        const float d = 1.0f + maxDip * depth * (0.5f - 0.5f * std::cos(kTwoPi * p));
+                        wetL = m_Delay[0].Read(d);
+                        wetR = m_Delay[1].Read(d);
+                    }
+                    else
+                    {
+                        // Half Speed (mode 0): linear read-delay ramp -> constant pitch down (up to -1 oct at depth=1).
+                        // Tape Brake (mode 1): quadratic read-delay ramp -> smooth turntable brake deceleration.
+                        const float curve = (mode == 0) ? (0.5f * p) : (0.46f * p * p);
+                        const float d = std::clamp(1.0f + cycleSamples * depth * curve, 1.0f, maxDelay);
+                        wetL = m_Delay[0].Read(d);
+                        wetR = m_Delay[1].Read(d);
+
+                        // Click-free raised-cosine crossfade back to fresh tap during the final 8% of the cycle.
+                        constexpr float kFadeStart = 0.92f;
+                        if (p > kFadeStart)
+                        {
+                            const float t = (p - kFadeStart) / (1.0f - kFadeStart);
+                            const float fade = 0.5f - 0.5f * std::cos(kPi * t);
+                            const float freshL = m_Delay[0].Read(1.0f);
+                            const float freshR = m_Delay[1].Read(1.0f);
+                            wetL = wetL * (1.0f - fade) + freshL * fade;
+                            wetR = wetR * (1.0f - fade) + freshR * fade;
+                        }
+                    }
+
+                    left[n] = dryL * (1.0f - mix) + wetL * mix;
+                    right[n] = dryR * (1.0f - mix) + wetR * mix;
+
+                    m_Phase += phaseStep;
+                    if (m_Phase >= 1.0)
+                        m_Phase -= std::floor(m_Phase);
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Phase = 0.0;
+                m_Depth = {};
+                m_Mix = {};
+            }
+
+            void Reset() override
+            {
+                m_Delay[0].Reset();
+                m_Delay[1].Reset();
+            }
+
+        private:
+            DelayLine m_Delay[2];
+            double m_Phase = 0.0;
+            GainRamp m_Depth, m_Mix;
+        };
+
+        class StereoShaperEffect final : public AudioEffect
+        {
+            enum { Width, Spread, Balance, Mix };
+
+        public:
+            explicit StereoShaperEffect(float sampleRate) : AudioEffect(AudioEffectType::StereoShaper, sampleRate)
+            {
+                m_DelayR.Resize(static_cast<uint32_t>(std::ceil(0.030f * sampleRate)) + 8);
+            }
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const float targetSpread = std::clamp(Value(Spread), 0.0f, 25.0f) * 0.001f * m_SampleRate;
+                if (!m_Started)
+                {
+                    m_SpreadSamples = targetSpread;
+                    m_Started = true;
+                }
+                const float slew = 1.0f - SmoothingCoefficient(0.03f, m_SampleRate);
+
+                float width, balance, mix;
+                const float widthStep = m_Width.BeginLinear(std::clamp(Value(Width), 0.0f, 2.0f), width, frames);
+                const float balStep = m_Balance.BeginLinear(std::clamp(Value(Balance), -1.0f, 1.0f), balance, frames);
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    width += widthStep;
+                    balance += balStep;
+                    mix += mixStep;
+                    m_SpreadSamples += (targetSpread - m_SpreadSamples) * slew;
+
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+                    m_DelayR.Push(dryR);
+
+                    float r = dryR;
+                    if (m_SpreadSamples >= 1.0f)
+                        r = m_DelayR.Read(m_SpreadSamples);
+                    else if (m_SpreadSamples > 1e-4f)
+                        r = dryR * (1.0f - m_SpreadSamples) + m_DelayR.Read(1.0f) * m_SpreadSamples;
+
+                    const float mid = 0.5f * (dryL + r);
+                    const float side = 0.5f * (dryL - r) * width;
+                    float wetL = mid + side;
+                    float wetR = mid - side;
+
+                    const float gainL = balance > 0.0f ? (1.0f - balance) : 1.0f;
+                    const float gainR = balance < 0.0f ? (1.0f + balance) : 1.0f;
+                    wetL *= gainL;
+                    wetR *= gainR;
+
+                    left[n] = dryL * (1.0f - mix) + wetL * mix;
+                    right[n] = dryR * (1.0f - mix) + wetR * mix;
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_SpreadSamples = 0.0f;
+                m_Width = {};
+                m_Balance = {};
+                m_Mix = {};
+            }
+
+            void Reset() override
+            {
+                m_DelayR.Reset();
+            }
+
+        private:
+            DelayLine m_DelayR;
+            float m_SpreadSamples = 0.0f;
+            bool m_Started = false;
+            GainRamp m_Width, m_Balance, m_Mix;
+        };
+
+        class TransientEffect final : public AudioEffect
+        {
+            enum { Attack, Sustain, Mix, Output };
+
+        public:
+            explicit TransientEffect(float sampleRate) : AudioEffect(AudioEffectType::Transient, sampleRate) {}
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const float fastAtk = SmoothingCoefficient(0.0005f, m_SampleRate);
+                const float fastRel = SmoothingCoefficient(0.018f, m_SampleRate);
+                const float medAtk = SmoothingCoefficient(0.018f, m_SampleRate);
+                const float medRel = SmoothingCoefficient(0.065f, m_SampleRate);
+                const float slowAtk = SmoothingCoefficient(0.065f, m_SampleRate);
+                const float slowRel = SmoothingCoefficient(0.280f, m_SampleRate);
+                const float gainSmooth = SmoothingCoefficient(0.0012f, m_SampleRate);
+
+                float attack, sustain, mix, output;
+                const float atkStep = m_Attack.BeginLinear(std::clamp(Value(Attack), -1.0f, 1.0f), attack, frames);
+                const float susStep = m_Sustain.BeginLinear(std::clamp(Value(Sustain), -1.0f, 1.0f), sustain, frames);
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+                const float outStep = m_Output.Begin(Value(Output), output, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    attack += atkStep;
+                    sustain += susStep;
+                    mix += mixStep;
+                    output += outStep;
+
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+                    const float peak = std::max(std::fabs(dryL), std::fabs(dryR));
+
+                    m_Fast = (peak > m_Fast ? fastAtk : fastRel) * m_Fast + (1.0f - (peak > m_Fast ? fastAtk : fastRel)) * peak;
+                    m_Med = (peak > m_Med ? medAtk : medRel) * m_Med + (1.0f - (peak > m_Med ? medAtk : medRel)) * peak;
+                    m_Slow = (peak > m_Slow ? slowAtk : slowRel) * m_Slow + (1.0f - (peak > m_Slow ? slowAtk : slowRel)) * peak;
+
+                    const float fastDb = LinearToDb(m_Fast + 1e-5f);
+                    const float medDb = LinearToDb(m_Med + 1e-5f);
+                    const float slowDb = LinearToDb(m_Slow + 1e-5f);
+
+                    const float atkTransient = std::clamp(fastDb - medDb, 0.0f, 18.0f);
+                    const float susBody = std::clamp(slowDb - fastDb, 0.0f, 18.0f);
+                    const float targetDb = std::clamp(attack * atkTransient * 0.78f + sustain * susBody * 0.65f, -18.0f, 18.0f);
+
+                    m_GainDb = gainSmooth * m_GainDb + (1.0f - gainSmooth) * targetDb;
+                    const float g = DbToLinear(m_GainDb);
+
+                    const float wetL = std::tanh(dryL * g * 0.9f) / 0.9f;
+                    const float wetR = std::tanh(dryR * g * 0.9f) / 0.9f;
+
+                    left[n] = (dryL * (1.0f - mix) + wetL * mix) * output;
+                    right[n] = (dryR * (1.0f - mix) + wetR * mix) * output;
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Attack = {};
+                m_Sustain = {};
+                m_Mix = {};
+                m_Output = {};
+            }
+
+            void Reset() override
+            {
+                m_Fast = m_Med = m_Slow = 0.0f;
+                m_GainDb = 0.0f;
+            }
+
+        private:
+            float m_Fast = 0.0f, m_Med = 0.0f, m_Slow = 0.0f;
+            float m_GainDb = 0.0f;
+            GainRamp m_Attack, m_Sustain, m_Mix, m_Output;
+        };
+
+        class FormantEffect final : public AudioEffect
+        {
+            enum { Vowel, Resonance, Mix, Output };
+
+        public:
+            explicit FormantEffect(float sampleRate) : AudioEffect(AudioEffectType::Formant, sampleRate) {}
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                // Classic talking vocal formant pairs (F1, F2) for A, E, I, O, U.
+                static constexpr float kF1[5] = { 730.0f, 530.0f, 270.0f, 570.0f, 300.0f };
+                static constexpr float kF2[5] = { 1090.0f, 1840.0f, 2290.0f, 840.0f, 870.0f };
+
+                const float targetVowel = std::clamp(Value(Vowel), 0.0f, 4.0f);
+                const float targetQ = std::clamp(Value(Resonance), 1.0f, 12.0f);
+                const float k = m_Started ? BlockSmoothing(frames, m_SampleRate) : 1.0f;
+                bool changed = !m_Started;
+                changed |= SmoothTowards(m_Vowel, targetVowel, k, false);
+                changed |= SmoothTowards(m_Q, targetQ, k, true);
+                m_Started = true;
+
+                if (changed)
+                {
+                    const int i0 = std::clamp(static_cast<int>(std::floor(m_Vowel)), 0, 4);
+                    const int i1 = std::min(i0 + 1, 4);
+                    const float frac = m_Vowel - static_cast<float>(i0);
+                    const float f1 = kF1[i0] * std::pow(kF1[i1] / kF1[i0], frac);
+                    const float f2 = kF2[i0] * std::pow(kF2[i1] / kF2[i0], frac);
+                    for (uint32_t ch = 0; ch < 2; ++ch)
+                    {
+                        m_F1[ch].Set(BiquadType::BandPass, f1, m_Q, 0.0f, m_SampleRate);
+                        m_F2[ch].Set(BiquadType::BandPass, f2, m_Q * 1.15f, 0.0f, m_SampleRate);
+                    }
+                }
+
+                // Slight gain compensation for narrow Q bandpass filters.
+                const float comp = 1.0f + 0.14f * std::sqrt(m_Q);
+                float mix, output;
+                const float mixStep = m_Mix.BeginLinear(std::clamp(Value(Mix), 0.0f, 1.0f), mix, frames);
+                const float outStep = m_Output.Begin(Value(Output), output, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    mix += mixStep;
+                    output += outStep;
+                    const float dryL = left[n];
+                    const float dryR = right[n];
+                    const float wetL = (m_F1[0].Process(dryL) * 1.15f + m_F2[0].Process(dryL) * 0.85f) * comp;
+                    const float wetR = (m_F1[1].Process(dryR) * 1.15f + m_F2[1].Process(dryR) * 0.85f) * comp;
+                    left[n] = (dryL * (1.0f - mix) + wetL * mix) * output;
+                    right[n] = (dryR * (1.0f - mix) + wetR * mix) * output;
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Started = false;
+                m_Vowel = 1.5f;
+                m_Q = 5.0f;
+                m_Mix = {};
+                m_Output = {};
+            }
+
+            void Reset() override
+            {
+                for (uint32_t ch = 0; ch < 2; ++ch)
+                {
+                    m_F1[ch].Reset();
+                    m_F2[ch].Reset();
+                }
+            }
+
+        private:
+            Biquad m_F1[2], m_F2[2];
+            float m_Vowel = 1.5f;
+            float m_Q = 5.0f;
+            bool m_Started = false;
+            GainRamp m_Mix, m_Output;
+        };
+
+        class TremoloEffect final : public AudioEffect
+        {
+            enum { Rate, Depth, Shape, Spread };
+
+            static float EvalShape(int shape, float p)
+            {
+                switch (shape)
+                {
+                case 1: // Triangle
+                    return 1.0f - std::fabs(2.0f * p - 1.0f);
+                case 2: // Square (smooth 4% anti-click edges)
+                {
+                    constexpr float e = 0.04f;
+                    if (p < e)
+                    {
+                        const float t = p / e;
+                        return 0.5f - 0.5f * std::cos(kPi * t);
+                    }
+                    if (p < 0.5f - e) return 1.0f;
+                    if (p < 0.5f + e)
+                    {
+                        const float t = (p - (0.5f - e)) / (2.0f * e);
+                        return 0.5f + 0.5f * std::cos(kPi * t);
+                    }
+                    return 0.0f;
+                }
+                case 3: // Ramp (smooth 4% anti-click wrap)
+                {
+                    constexpr float e = 0.04f;
+                    if (p > 1.0f - e)
+                    {
+                        const float t = (p - (1.0f - e)) / e;
+                        return (1.0f - e) * (0.5f + 0.5f * std::cos(kPi * t));
+                    }
+                    return p;
+                }
+                default: // Sine
+                    return 0.5f - 0.5f * std::cos(kTwoPi * p);
+                }
+            }
+
+        public:
+            explicit TremoloEffect(float sampleRate) : AudioEffect(AudioEffectType::Tremolo, sampleRate) {}
+
+            void Process(float* left, float* right, uint32_t frames, const float*, const float*) override
+            {
+                const double step = static_cast<double>(std::clamp(Value(Rate), 0.25f, 16.0f)) / static_cast<double>(m_SampleRate);
+                const int shape = std::clamp(static_cast<int>(std::lround(Value(Shape))), 0, 3);
+                const float spread = std::clamp(Value(Spread), 0.0f, 1.0f) * 0.5f;
+
+                float depth;
+                const float depthStep = m_Depth.BeginLinear(std::clamp(Value(Depth), 0.0f, 1.0f), depth, frames);
+
+                for (uint32_t n = 0; n < frames; ++n)
+                {
+                    depth += depthStep;
+                    const float pL = static_cast<float>(m_Phase);
+                    float pR = pL + spread;
+                    if (pR >= 1.0f) pR -= 1.0f;
+
+                    const float gainL = 1.0f - depth * EvalShape(shape, pL);
+                    const float gainR = 1.0f - depth * EvalShape(shape, pR);
+                    left[n] *= gainL;
+                    right[n] *= gainR;
+
+                    m_Phase += step;
+                    if (m_Phase >= 1.0)
+                        m_Phase -= std::floor(m_Phase);
+                }
+            }
+
+            void Restart() override
+            {
+                Reset();
+                m_Phase = 0.0;
+                m_Depth = {};
+            }
+
+            void Reset() override {}
+
+        private:
+            double m_Phase = 0.0;
+            GainRamp m_Depth;
+        };
     }
 
     AudioEffect::AudioEffect(AudioEffectType type, float sampleRate) : m_Type(type), m_SampleRate(sampleRate)
@@ -1430,6 +2238,14 @@ namespace NoxAudio
         case AudioEffectType::Distortion: effect = std::make_unique<DistortionEffect>(sampleRate); break;
         case AudioEffectType::Bitcrusher: effect = std::make_unique<BitcrusherEffect>(sampleRate); break;
         case AudioEffectType::AutoPan: effect = std::make_unique<AutoPanEffect>(sampleRate); break;
+        case AudioEffectType::Butter: effect = std::make_unique<ButterEffect>(sampleRate); break;
+        case AudioEffectType::Stutter: effect = std::make_unique<StutterEffect>(sampleRate); break;
+        case AudioEffectType::Maximizer: effect = std::make_unique<MaximizerEffect>(sampleRate); break;
+        case AudioEffectType::TapeStop: effect = std::make_unique<TapeStopEffect>(sampleRate); break;
+        case AudioEffectType::StereoShaper: effect = std::make_unique<StereoShaperEffect>(sampleRate); break;
+        case AudioEffectType::Transient: effect = std::make_unique<TransientEffect>(sampleRate); break;
+        case AudioEffectType::Formant: effect = std::make_unique<FormantEffect>(sampleRate); break;
+        case AudioEffectType::Tremolo: effect = std::make_unique<TremoloEffect>(sampleRate); break;
         default: return nullptr;
         }
         effect->Reset();
