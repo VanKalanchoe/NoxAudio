@@ -614,7 +614,7 @@ namespace NoxAudio
                     Read(node, "Name", track.Name, where);
                 if (!track.Name.empty())
                     where = "Tracks > " + track.Name;
-                CheckKeys(node, { "Name", "Instrument", "Volume", "Pan", "Layer", "Reverb", "Delay", "Duck", "Fade", "Effects", "Play", "Notes", "Transpose", "Gate",
+                CheckKeys(node, { "Name", "Instrument", "Volume", "Pan", "Layer", "Reverb", "Delay", "Duck", "Fade", "Glide", "Modulations", "Effects", "Play", "Notes", "Transpose", "Gate",
                                   "Velocity", "Voices", "Mode", "Mute", "Cut", "Drums", "Dials", "Sample" }, where, keepUnknown ? &track.Unknown : nullptr);
                 Read(node, "Instrument", track.Instrument, where);
                 Read(node, "Volume", track.GainDb, where);
@@ -683,6 +683,44 @@ namespace NoxAudio
                         if (track.Fade.size() > 1 && track.Fade[track.Fade.size() - 2].Beat > track.Fade.back().Beat)
                             Fail(where + " > Fade", "the beats go up");
                     }
+                Read(node, "Glide", track.GlideSeconds, where);
+                if (const YAML::Node mods = node["Modulations"])
+                {
+                    const std::string at = where + " > Modulations";
+                    if (!mods.IsSequence())
+                        Fail(at, "a list of modulations is expected");
+                    for (const YAML::Node& item : mods)
+                    {
+                        CheckKeys(item, { "Source", "Target", "Shape", "Rate", "Depth", "Effect", "Parameter", "Sidechain", "Bypass" }, at);
+                        MusicModulator mod;
+                        if (const YAML::Node src = item["Source"])
+                        {
+                            const std::string s = Get<std::string>(src, at + " > Source");
+                            if (s == "LFO") mod.Source = ModSourceType::LFO;
+                            else if (s == "Heart") mod.Source = ModSourceType::Heart;
+                            else if (s == "Envelope") mod.Source = ModSourceType::Envelope;
+                            else if (s == "Random") mod.Source = ModSourceType::Random;
+                            else Fail(at + " > Source", "it is LFO, Heart, Envelope or Random");
+                        }
+                        if (const YAML::Node tgt = item["Target"])
+                        {
+                            const std::string s = Get<std::string>(tgt, at + " > Target");
+                            if (s == "Volume") mod.Target = ModTargetType::Volume;
+                            else if (s == "Pan") mod.Target = ModTargetType::Pan;
+                            else if (s == "EffectParam") mod.Target = ModTargetType::EffectParam;
+                            else if (s == "Pitch") mod.Target = ModTargetType::Pitch;
+                            else Fail(at + " > Target", "it is Volume, Pan, EffectParam or Pitch");
+                        }
+                        Read(item, "Shape", mod.Shape, at);
+                        Read(item, "Rate", mod.RateBeats, at);
+                        Read(item, "Depth", mod.Depth, at);
+                        Read(item, "Effect", mod.EffectIndex, at);
+                        Read(item, "Parameter", mod.Parameter, at);
+                        Read(item, "Sidechain", mod.SidechainTrack, at);
+                        Read(item, "Bypass", mod.Bypass, at);
+                        track.Modulations.push_back(std::move(mod));
+                    }
+                }
                 track.Effects = ParseEffects(node["Effects"], where + " > Effects", keepUnknown);
                 TrackPlay play;
                 Read(node, "Velocity", play.Velocity, where);
@@ -976,6 +1014,34 @@ namespace NoxAudio
                 for (const MusicFadePoint& point : track.Fade)
                     fade += (fade.empty() ? "" : " ") + NumberText(point.Beat) + ":" + FloatText(point.Db);
                 out << YAML::Key << "Fade" << YAML::Value << YAML::DoubleQuoted << fade;
+            }
+            if (track.GlideSeconds > 0.0f)
+                out << YAML::Key << "Glide" << YAML::Value << FloatText(track.GlideSeconds);
+            if (!track.Modulations.empty())
+            {
+                out << YAML::Key << "Modulations" << YAML::Value << YAML::BeginSeq;
+                for (const MusicModulator& mod : track.Modulations)
+                {
+                    const char* src = mod.Source == ModSourceType::Heart ? "Heart" : mod.Source == ModSourceType::Envelope ? "Envelope" : mod.Source == ModSourceType::Random ? "Random" : "LFO";
+                    const char* tgt = mod.Target == ModTargetType::Pan ? "Pan" : mod.Target == ModTargetType::EffectParam ? "EffectParam" : mod.Target == ModTargetType::Pitch ? "Pitch" : "Volume";
+                    out << YAML::Flow << YAML::BeginMap;
+                    out << YAML::Key << "Source" << YAML::Value << src;
+                    out << YAML::Key << "Target" << YAML::Value << tgt;
+                    if (mod.Shape != 0)
+                        out << YAML::Key << "Shape" << YAML::Value << mod.Shape;
+                    out << YAML::Key << "Rate" << YAML::Value << FloatText(mod.RateBeats);
+                    out << YAML::Key << "Depth" << YAML::Value << FloatText(mod.Depth);
+                    if (mod.EffectIndex >= 0)
+                        out << YAML::Key << "Effect" << YAML::Value << mod.EffectIndex;
+                    if (!mod.Parameter.empty())
+                        out << YAML::Key << "Parameter" << YAML::Value << mod.Parameter;
+                    if (!mod.SidechainTrack.empty())
+                        out << YAML::Key << "Sidechain" << YAML::Value << mod.SidechainTrack;
+                    if (mod.Bypass)
+                        out << YAML::Key << "Bypass" << YAML::Value << true;
+                    out << YAML::EndMap << YAML::Block;
+                }
+                out << YAML::EndSeq;
             }
             if (!track.Effects.empty())
             {

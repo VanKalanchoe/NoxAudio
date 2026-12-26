@@ -1785,7 +1785,7 @@ namespace NoxAudio
                        (135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f)));
         }
 
-        // A synth's 4-pole resonant low pass (Moog-style): Vadim Zavalishin's zero-delay-feedback ladder, its input driven through tanh.
+        // A synth's 4-pole resonant low pass (analog ladder): Vadim Zavalishin's zero-delay-feedback ladder, its input driven through tanh.
         // Resonance 1 self-oscillates.
         struct LadderFilter
         {
@@ -2280,6 +2280,14 @@ namespace NoxAudio
         RegisterEffectNode<AudioEffectType::Distortion>();
         RegisterEffectNode<AudioEffectType::Bitcrusher>();
         RegisterEffectNode<AudioEffectType::AutoPan>();
+        RegisterEffectNode<AudioEffectType::Butter>();
+        RegisterEffectNode<AudioEffectType::Stutter>();
+        RegisterEffectNode<AudioEffectType::Maximizer>();
+        RegisterEffectNode<AudioEffectType::TapeStop>();
+        RegisterEffectNode<AudioEffectType::StereoShaper>();
+        RegisterEffectNode<AudioEffectType::Transient>();
+        RegisterEffectNode<AudioEffectType::Formant>();
+        RegisterEffectNode<AudioEffectType::Tremolo>();
 
         // Music: Note Clip -> (a Notes wire) -> Instrument.
         RegisterMusicNodeTypes();

@@ -746,89 +746,302 @@ namespace NoxAudio
         }
     }
 
+    namespace
+    {
+        struct PreparedMod
+        {
+            const MusicModulator* Mod = nullptr;
+            std::vector<double> Onsets;
+            uint32_t Seed = 0;
+        };
+
+        std::vector<double> CollectNoteOnsets(const MusicTrack& track)
+        {
+            std::vector<double> onsets;
+            onsets.reserve(track.Notes.size());
+            for (const MusicNote& note : track.Notes)
+                onsets.push_back(note.Start);
+            std::sort(onsets.begin(), onsets.end());
+            return onsets;
+        }
+
+        std::vector<double> CollectSidechainOnsets(const MusicSong& song, const std::string& sidechainTrack)
+        {
+            if (sidechainTrack.empty())
+                return {};
+            for (const MusicTrack& other : song.Tracks)
+                if (other.Name == sidechainTrack && other.Heard())
+                    return CollectNoteOnsets(other);
+            return {};
+        }
+
+        float PhaseFromOnsets(double beat, const std::vector<double>& onsets, double rateBeats, double loopBeats)
+        {
+            if (!onsets.empty())
+            {
+                const auto it = std::upper_bound(onsets.begin(), onsets.end(), beat);
+                double elapsed = 0.0;
+                if (it != onsets.begin())
+                    elapsed = beat - *std::prev(it);
+                else if (loopBeats > 0.0)
+                    elapsed = beat - (onsets.back() - loopBeats);
+                else
+                    return 1.0f;
+                return static_cast<float>(std::clamp(elapsed / rateBeats, 0.0, 1.0));
+            }
+            const double cycle = beat / rateBeats;
+            return static_cast<float>(cycle - std::floor(cycle));
+        }
+
+        float HashBipolar(uint64_t step, uint32_t seed)
+        {
+            uint64_t x = (step + 1ull) * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull);
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            x = x ^ (x >> 31);
+            return static_cast<float>(x >> 40) / 8388608.0f - 1.0f;
+        }
+
+        // Evaluates a modulator at `beat`.
+        // LFO & Random return bipolar [-1, +1]; Heart & Envelope return unipolar [0, 1] (peak at onset, decaying to 0).
+        float EvaluateModSource(const PreparedMod& pm, double beat, double loopBeats)
+        {
+            const MusicModulator& mod = *pm.Mod;
+            const double rate = std::max(static_cast<double>(mod.RateBeats), 0.03125);
+            switch (mod.Source)
+            {
+            case ModSourceType::LFO:
+            {
+                const double cycle = beat / rate;
+                const double p = cycle - std::floor(cycle);
+                switch (mod.Shape)
+                {
+                case 1: // Triangle (starts at 0)
+                {
+                    const double q = p + 0.25 - std::floor(p + 0.25);
+                    return static_cast<float>(1.0 - 4.0 * std::fabs(q - 0.5));
+                }
+                case 2: // Saw
+                    return static_cast<float>(2.0 * p - 1.0);
+                case 3: // Square
+                    return p < 0.5 ? 1.0f : -1.0f;
+                default: // Sine
+                    return static_cast<float>(std::sin(2.0 * kPi * p));
+                }
+            }
+            case ModSourceType::Heart:
+            {
+                const float u = PhaseFromOnsets(beat, pm.Onsets, rate, loopBeats);
+                if (mod.Shape == 1) // Pulse (heartbeat double-pulse)
+                {
+                    const float p1 = std::exp(-8.0f * u);
+                    const float p2 = u > 0.22f ? 0.6f * std::exp(-10.0f * (u - 0.22f)) : 0.0f;
+                    return std::clamp(p1 + p2, 0.0f, 1.0f);
+                }
+                // Pump (sidechain ducking envelope: 1.0 right at kick/beat, smooth recovery to 0.0)
+                if (u < 0.03f)
+                    return u / 0.03f;
+                return std::pow(1.0f - (u - 0.03f) / 0.97f, 1.8f);
+            }
+            case ModSourceType::Envelope:
+            {
+                const float u = PhaseFromOnsets(beat, pm.Onsets, rate, loopBeats);
+                if (u < 0.02f)
+                    return u / 0.02f;
+                return std::pow(1.0f - (u - 0.02f) / 0.98f, 1.6f);
+            }
+            case ModSourceType::Random:
+            {
+                const double cycle = std::max(0.0, beat / rate);
+                const uint64_t step = static_cast<uint64_t>(std::floor(cycle));
+                const float a = HashBipolar(step, pm.Seed);
+                if (mod.Shape == 1)
+                {
+                    const float b = HashBipolar(step + 1, pm.Seed);
+                    const float t = static_cast<float>(cycle - std::floor(cycle));
+                    const float s = t * t * (3.0f - 2.0f * t);
+                    return a + (b - a) * s;
+                }
+                return a;
+            }
+            }
+            return 0.0f;
+        }
+
+        float ModToParamDelta(const PreparedMod& pm, double beat, double loopBeats)
+        {
+            const MusicModulator& mod = *pm.Mod;
+            const float val = EvaluateModSource(pm, beat, loopBeats);
+            if (mod.Source == ModSourceType::Heart)
+                return mod.Shape == 0 ? -mod.Depth * val : mod.Depth * val;
+            if (mod.Source == ModSourceType::Envelope)
+                return mod.Depth * val;
+            return 0.5f * mod.Depth * val; // LFO / Random bipolar
+        }
+
+        bool RunEffectModulated(std::vector<float>& audio, AudioEffectType type, const std::vector<std::pair<std::string, float>>& parameters, double beatSeconds,
+                                float rate, bool loop, bool send, const std::vector<PreparedMod>& effectMods, double loopBeats, std::string& outError)
+        {
+            const std::unique_ptr<AudioEffect> effect = CreateAudioEffect(type, rate);
+            if (!effect)
+            {
+                outError = "The effect " + std::string(AudioEffectTypeToString(type)) + " cannot be made.";
+                return false;
+            }
+            const size_t frames = audio.size() / 2;
+            const double seconds = static_cast<double>(frames) / rate;
+            auto set = [&](const char* name, float value)
+            {
+                if (const int32_t index = FindAudioEffectParameter(type, name); index >= 0)
+                    effect->SetParameter(static_cast<uint32_t>(index), value);
+            };
+            bool hasBpmOverride = false;
+            for (const auto& [name, value] : parameters)
+            {
+                if (type == AudioEffectType::Delay && name == "Beats")
+                {
+                    set("Time Left", static_cast<float>(value * beatSeconds * 1000.0));
+                    set("Time Right", static_cast<float>(value * beatSeconds * 1000.0));
+                    continue;
+                }
+                if ((type == AudioEffectType::Tremolo || type == AudioEffectType::TapeStop) && name == "Beats" && beatSeconds > 0.0 && value > 0.0f)
+                {
+                    const int32_t rateIdx = FindAudioEffectParameter(type, "Rate");
+                    if (rateIdx >= 0)
+                    {
+                        const AudioEffectParameterInfo& info = GetAudioEffectInfo(type).Parameters[static_cast<size_t>(rateIdx)];
+                        effect->SetParameter(static_cast<uint32_t>(rateIdx), std::clamp(static_cast<float>(1.0 / (value * beatSeconds)), info.Min, info.Max));
+                    }
+                    continue;
+                }
+                if (type == AudioEffectType::Stutter && name == "BPM")
+                    hasBpmOverride = true;
+                const int32_t index = FindAudioEffectParameter(type, name);
+                if (index < 0)
+                {
+                    outError = "The " + std::string(AudioEffectTypeToString(type)) + " effect has no parameter \"" + name + "\".";
+                    return false;
+                }
+                const AudioEffectParameterInfo& info = GetAudioEffectInfo(type).Parameters[static_cast<size_t>(index)];
+                effect->SetParameter(static_cast<uint32_t>(index), std::clamp(value, info.Min, info.Max));
+            }
+            if (type == AudioEffectType::Stutter && !hasBpmOverride && beatSeconds > 0.0)
+                set("BPM", std::clamp(static_cast<float>(60.0 / beatSeconds), 40.0f, 240.0f));
+            if (send)
+            {
+                set("Wet", 0.0f);
+                set("Dry", AudioDSP::kSilenceDb);
+            }
+            const int32_t lfo = FindAudioEffectParameter(type, "Rate");
+            if (loop && lfo >= 0 && seconds > 0.0)
+                effect->SetParameter(static_cast<uint32_t>(lfo), static_cast<float>(std::max(1.0, std::round(effect->GetParameter(static_cast<uint32_t>(lfo)) * seconds)) / seconds));
+
+            struct ParamTarget
+            {
+                uint32_t Index = 0;
+                float BaseNorm = 0.0f;
+                const AudioEffectParameterInfo* Info = nullptr;
+                std::vector<const PreparedMod*> Mods;
+            };
+            std::vector<ParamTarget> paramTargets;
+            if (!effectMods.empty())
+            {
+                const AudioEffectInfo& info = GetAudioEffectInfo(type);
+                for (const PreparedMod& pm : effectMods)
+                {
+                    const int32_t idx = FindAudioEffectParameter(type, pm.Mod->Parameter);
+                    if (idx < 0)
+                        continue;
+                    auto it = std::find_if(paramTargets.begin(), paramTargets.end(), [&](const ParamTarget& pt) { return pt.Index == static_cast<uint32_t>(idx); });
+                    if (it == paramTargets.end())
+                    {
+                        const AudioEffectParameterInfo& pInfo = info.Parameters[static_cast<size_t>(idx)];
+                        const float baseVal = effect->GetParameter(static_cast<uint32_t>(idx));
+                        float baseNorm = 0.0f;
+                        if (pInfo.Logarithmic && pInfo.Min > 0.0f && pInfo.Max > pInfo.Min)
+                            baseNorm = std::log(std::clamp(baseVal, pInfo.Min, pInfo.Max) / pInfo.Min) / std::log(pInfo.Max / pInfo.Min);
+                        else
+                            baseNorm = (baseVal - pInfo.Min) / std::max(pInfo.Max - pInfo.Min, 1e-9f);
+                        paramTargets.push_back({ static_cast<uint32_t>(idx), std::clamp(baseNorm, 0.0f, 1.0f), &pInfo, { &pm } });
+                    }
+                    else
+                    {
+                        it->Mods.push_back(&pm);
+                    }
+                }
+            }
+
+            auto applyModsAt = [&](size_t frameAt)
+            {
+                if (paramTargets.empty() || beatSeconds <= 0.0)
+                    return;
+                const double beat = (static_cast<double>(frameAt) / static_cast<double>(rate)) / beatSeconds;
+                for (const ParamTarget& pt : paramTargets)
+                {
+                    float delta = 0.0f;
+                    for (const PreparedMod* pm : pt.Mods)
+                        delta += ModToParamDelta(*pm, beat, loopBeats);
+                    const float norm = std::clamp(pt.BaseNorm + delta, 0.0f, 1.0f);
+                    const AudioEffectParameterInfo& pInfo = *pt.Info;
+                    float val = 0.0f;
+                    if (pInfo.Logarithmic && pInfo.Min > 0.0f && pInfo.Max > pInfo.Min)
+                        val = pInfo.Min * std::pow(pInfo.Max / pInfo.Min, norm);
+                    else
+                        val = pInfo.Min + norm * (pInfo.Max - pInfo.Min);
+                    effect->SetParameter(pt.Index, std::clamp(val, pInfo.Min, pInfo.Max));
+                }
+            };
+
+            const size_t blend = loop ? std::min<size_t>(static_cast<size_t>(rate * 0.1f), frames / 4) : 0;
+            const std::vector<float> dry(audio.begin(), audio.begin() + static_cast<ptrdiff_t>(blend * 2));
+            std::vector<float> left(AudioEffect::MaxFrames), right(AudioEffect::MaxFrames);
+            const int warmUps = loop && seconds > 0.0 ? static_cast<int>(std::ceil(20.0 / seconds)) : 0;
+            for (int pass = 0; pass <= warmUps; ++pass)
+                for (size_t at = 0; at < frames; at += AudioEffect::MaxFrames)
+                {
+                    applyModsAt(at);
+                    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, frames - at));
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        left[i] = audio[(at + i) * 2];
+                        right[i] = audio[(at + i) * 2 + 1];
+                    }
+                    effect->Process(left.data(), right.data(), count);
+                    if (pass == warmUps)
+                        for (uint32_t i = 0; i < count; ++i)
+                        {
+                            audio[(at + i) * 2] = left[i];
+                            audio[(at + i) * 2 + 1] = right[i];
+                        }
+                }
+            // What the effect moves inside (a reverb's modulated lines) is not back where it was after one round: the sound that would
+            // follow the end goes over into the start, so there is no step between them.
+            for (size_t at = 0; at < blend; at += AudioEffect::MaxFrames)
+            {
+                applyModsAt(at);
+                const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, blend - at));
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    left[i] = dry[(at + i) * 2];
+                    right[i] = dry[(at + i) * 2 + 1];
+                }
+                effect->Process(left.data(), right.data(), count);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const float x = static_cast<float>(at + i) / static_cast<float>(blend);
+                    const float in = x * x * (3.0f - 2.0f * x);
+                    audio[(at + i) * 2] = left[i] + (audio[(at + i) * 2] - left[i]) * in;
+                    audio[(at + i) * 2 + 1] = right[i] + (audio[(at + i) * 2 + 1] - right[i]) * in;
+                }
+            }
+            return true;
+        }
+    }
+
     bool RunEffect(std::vector<float>& audio, AudioEffectType type, const std::vector<std::pair<std::string, float>>& parameters, double beatSeconds,
                    float rate, bool loop, bool send, std::string& outError)
     {
-        const std::unique_ptr<AudioEffect> effect = CreateAudioEffect(type, rate);
-        if (!effect)
-        {
-            outError = "The effect " + std::string(AudioEffectTypeToString(type)) + " cannot be made.";
-            return false;
-        }
-        const size_t frames = audio.size() / 2;
-        const double seconds = static_cast<double>(frames) / rate;
-        auto set = [&](const char* name, float value)
-        {
-            if (const int32_t index = FindAudioEffectParameter(type, name); index >= 0)
-                effect->SetParameter(static_cast<uint32_t>(index), value);
-        };
-        for (const auto& [name, value] : parameters)
-        {
-            if (type == AudioEffectType::Delay && name == "Beats")
-            {
-                set("Time Left", static_cast<float>(value * beatSeconds * 1000.0));
-                set("Time Right", static_cast<float>(value * beatSeconds * 1000.0));
-                continue;
-            }
-            const int32_t index = FindAudioEffectParameter(type, name);
-            if (index < 0)
-            {
-                outError = "The " + std::string(AudioEffectTypeToString(type)) + " effect has no parameter \"" + name + "\".";
-                return false;
-            }
-            const AudioEffectParameterInfo& info = GetAudioEffectInfo(type).Parameters[static_cast<size_t>(index)];
-            effect->SetParameter(static_cast<uint32_t>(index), std::clamp(value, info.Min, info.Max));
-        }
-        if (send)
-        {
-            set("Wet", 0.0f);
-            set("Dry", AudioDSP::kSilenceDb);
-        }
-        const int32_t lfo = FindAudioEffectParameter(type, "Rate");
-        if (loop && lfo >= 0 && seconds > 0.0)
-            effect->SetParameter(static_cast<uint32_t>(lfo), static_cast<float>(std::max(1.0, std::round(effect->GetParameter(static_cast<uint32_t>(lfo)) * seconds)) / seconds));
-
-        const size_t blend = loop ? std::min<size_t>(static_cast<size_t>(rate * 0.1f), frames / 4) : 0;
-        const std::vector<float> dry(audio.begin(), audio.begin() + static_cast<ptrdiff_t>(blend * 2));
-        std::vector<float> left(AudioEffect::MaxFrames), right(AudioEffect::MaxFrames);
-        const int warmUps = loop && seconds > 0.0 ? static_cast<int>(std::ceil(20.0 / seconds)) : 0;
-        for (int pass = 0; pass <= warmUps; ++pass)
-            for (size_t at = 0; at < frames; at += AudioEffect::MaxFrames)
-            {
-                const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, frames - at));
-                for (uint32_t i = 0; i < count; ++i)
-                {
-                    left[i] = audio[(at + i) * 2];
-                    right[i] = audio[(at + i) * 2 + 1];
-                }
-                effect->Process(left.data(), right.data(), count);
-                if (pass == warmUps)
-                    for (uint32_t i = 0; i < count; ++i)
-                    {
-                        audio[(at + i) * 2] = left[i];
-                        audio[(at + i) * 2 + 1] = right[i];
-                    }
-            }
-        // What the effect moves inside (a reverb's modulated lines) is not back where it was after one round: the sound that would
-        // follow the end goes over into the start, so there is no step between them.
-        for (size_t at = 0; at < blend; at += AudioEffect::MaxFrames)
-        {
-            const uint32_t count = static_cast<uint32_t>(std::min<size_t>(AudioEffect::MaxFrames, blend - at));
-            for (uint32_t i = 0; i < count; ++i)
-            {
-                left[i] = dry[(at + i) * 2];
-                right[i] = dry[(at + i) * 2 + 1];
-            }
-            effect->Process(left.data(), right.data(), count);
-            for (uint32_t i = 0; i < count; ++i)
-            {
-                const float x = static_cast<float>(at + i) / static_cast<float>(blend);
-                const float in = x * x * (3.0f - 2.0f * x);
-                audio[(at + i) * 2] = left[i] + (audio[(at + i) * 2] - left[i]) * in;
-                audio[(at + i) * 2 + 1] = right[i] + (audio[(at + i) * 2 + 1] - right[i]) * in;
-            }
-        }
-        return true;
+        return RunEffectModulated(audio, type, parameters, beatSeconds, rate, loop, send, {}, 0.0, outError);
     }
 
     namespace
@@ -840,7 +1053,7 @@ namespace NoxAudio
             return song.Loop || !song.Master.empty() || song.LoudnessLufs < 0.0f || song.VolumeDb != 0.0f || song.SoftLimit ||
                    std::any_of(song.Tracks.begin(), song.Tracks.end(), [](const MusicTrack& track)
                    {
-                       return !track.Effects.empty() || track.ReverbSendDb > AudioDSP::kSilenceDb || track.DelaySendDb > AudioDSP::kSilenceDb ||
+                       return !track.Effects.empty() || !track.Modulations.empty() || track.ReverbSendDb > AudioDSP::kSilenceDb || track.DelaySendDb > AudioDSP::kSilenceDb ||
                               !track.DuckBy.empty() || !track.Fade.empty() || !track.Layer.empty();
                    });
         }
@@ -990,8 +1203,24 @@ namespace NoxAudio
             for (size_t i = frames * 2; i < audio.size(); ++i) // what rings on past the end is heard over the start
                 audio[i % (frames * 2)] += audio[i];
         audio.resize(frames * 2, 0.0f);
-        for (const MusicEffect& effect : track.Effects)
+        const double beatSeconds = song.BeatsToSeconds(1.0);
+        const double loopBeats = song.Loop ? SongEndBeats(song) : 0.0;
+        const std::vector<double> trackOnsets = track.Modulations.empty() ? std::vector<double>{} : CollectNoteOnsets(track);
+        auto makePrepared = [&](const MusicModulator& mod, size_t mIdx) -> PreparedMod
         {
+            PreparedMod pm;
+            pm.Mod = &mod;
+            pm.Seed = static_cast<uint32_t>(index * 1000003u + mIdx * 7919u + 31u);
+            if (mod.Source == ModSourceType::Heart && !mod.SidechainTrack.empty())
+                pm.Onsets = CollectSidechainOnsets(song, mod.SidechainTrack);
+            else if (mod.Source == ModSourceType::Envelope)
+                pm.Onsets = trackOnsets;
+            return pm;
+        };
+
+        for (size_t eIdx = 0; eIdx < track.Effects.size(); ++eIdx)
+        {
+            const MusicEffect& effect = track.Effects[eIdx];
             if (effect.Bypass)
                 continue;
             if (effect.Type == AudioEffectType::Count)
@@ -999,8 +1228,87 @@ namespace NoxAudio
                 outWarnings.push_back(track.Name + ": an effect this version does not know is left out (it stays in the song).");
                 continue;
             }
-            if (!RunEffect(audio, effect.Type, effect.Parameters, song.BeatsToSeconds(1.0), rate, song.Loop, false, outError))
+            std::vector<PreparedMod> effectMods;
+            for (size_t mIdx = 0; mIdx < track.Modulations.size(); ++mIdx)
+            {
+                const MusicModulator& mod = track.Modulations[mIdx];
+                if (!mod.Bypass && mod.Target == ModTargetType::EffectParam && mod.EffectIndex == static_cast<int>(eIdx))
+                    effectMods.push_back(makePrepared(mod, mIdx));
+            }
+            if (!RunEffectModulated(audio, effect.Type, effect.Parameters, beatSeconds, rate, song.Loop, false, effectMods, loopBeats, outError))
                 return false;
+        }
+
+        // Track-level Volume (tremolo / Heart BPM & sidechain pump) and Pan (auto-pan / random pan) modulations.
+        std::vector<PreparedMod> volPanMods;
+        for (size_t mIdx = 0; mIdx < track.Modulations.size(); ++mIdx)
+        {
+            const MusicModulator& mod = track.Modulations[mIdx];
+            if (!mod.Bypass && (mod.Target == ModTargetType::Volume || mod.Target == ModTargetType::Pan))
+                volPanMods.push_back(makePrepared(mod, mIdx));
+        }
+        if (!volPanMods.empty() && beatSeconds > 0.0)
+        {
+            auto evalGains = [&](size_t frameAt, float& outL, float& outR)
+            {
+                const double beat = (static_cast<double>(frameAt) / static_cast<double>(rate)) / beatSeconds;
+                float vol = 1.0f;
+                float pan = 0.0f;
+                for (const PreparedMod& pm : volPanMods)
+                {
+                    const MusicModulator& mod = *pm.Mod;
+                    const float val = EvaluateModSource(pm, beat, loopBeats);
+                    if (mod.Target == ModTargetType::Volume)
+                    {
+                        if (mod.Source == ModSourceType::Heart)
+                        {
+                            if (mod.Shape == 0) // Pump: duck on beat/kick
+                                vol *= std::clamp(1.0f - mod.Depth * val, 0.0f, 2.0f);
+                            else // Pulse: rhythmic accent gate
+                                vol *= std::clamp((1.0f - mod.Depth) + mod.Depth * val, 0.0f, 2.0f);
+                        }
+                        else if (mod.Source == ModSourceType::Envelope)
+                        {
+                            vol *= mod.Depth >= 0.0f ? std::clamp(1.0f + mod.Depth * (val - 1.0f), 0.0f, 2.0f)
+                                                     : std::clamp(1.0f + mod.Depth * val, 0.0f, 2.0f);
+                        }
+                        else // LFO / Random tremolo (stays <= 1.0 when Depth > 0)
+                        {
+                            vol *= std::clamp(1.0f + 0.5f * mod.Depth * (val - 1.0f), 0.0f, 2.0f);
+                        }
+                    }
+                    else if (mod.Target == ModTargetType::Pan)
+                    {
+                        if (mod.Source == ModSourceType::Heart || mod.Source == ModSourceType::Envelope)
+                            pan += mod.Depth * (val * 2.0f - 1.0f);
+                        else
+                            pan += mod.Depth * val;
+                    }
+                }
+                pan = std::clamp(pan, -1.0f, 1.0f);
+                const float angle = (pan + 1.0f) * 0.25f * static_cast<float>(kPi);
+                outL = vol * std::cos(angle) * 1.41421356f;
+                outR = vol * std::sin(angle) * 1.41421356f;
+            };
+
+            constexpr size_t kSubBlock = 64;
+            float curL = 1.0f, curR = 1.0f;
+            evalGains(0, curL, curR);
+            for (size_t at = 0; at < frames; at += kSubBlock)
+            {
+                const size_t count = std::min(kSubBlock, frames - at);
+                float nextL = curL, nextR = curR;
+                evalGains(at + count, nextL, nextR);
+                const float stepL = (nextL - curL) / static_cast<float>(count);
+                const float stepR = (nextR - curR) / static_cast<float>(count);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    curL += stepL;
+                    curR += stepR;
+                    audio[(at + i) * 2] *= curL;
+                    audio[(at + i) * 2 + 1] *= curR;
+                }
+            }
         }
         return true;
     }
@@ -1374,6 +1682,7 @@ namespace NoxAudio
                 std::string Instrument;
                 uint64_t Start = 0, Off = 0;
                 int32_t Key = 60;
+                int32_t PrevKey = -1;     // previous note's key for universal portamento (GlideSeconds > 0)
                 float Velocity = 0.8f;
                 std::vector<Glide> Glides;
             };
@@ -1384,6 +1693,7 @@ namespace NoxAudio
                     order.push_back(n);
                 auto startOf = [&](const MusicNote& note) { return static_cast<uint64_t>(std::llround(std::max(0.0, song.BeatsToSeconds(note.Start)) * rate)); };
                 std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return startOf(track.Notes[a]) < startOf(track.Notes[b]); });
+                int32_t lastKey = -1;
                 for (size_t n : order)
                 {
                     const MusicNote& note = track.Notes[n];
@@ -1399,9 +1709,12 @@ namespace NoxAudio
                     {
                         plans.back().Glides.push_back({ start, note.Key });
                         plans.back().Off = start + length;
+                        lastKey = note.Key;
                         continue;
                     }
-                    plans.push_back({ n, name, start, start + length, note.Key, std::clamp(note.Velocity, 0.0f, 1.0f), {} });
+                    const int32_t prevKey = (!track.Drums && track.GlideSeconds > 0.001f && lastKey >= 0 && lastKey != note.Key) ? lastKey : -1;
+                    plans.push_back({ n, name, start, start + length, note.Key, prevKey, std::clamp(note.Velocity, 0.0f, 1.0f), {} });
+                    lastKey = note.Key;
                 }
             }
 
@@ -1491,12 +1804,43 @@ namespace NoxAudio
             const uint32_t limit = track.Mode == VoiceMode::Poly ? static_cast<uint32_t>(std::clamp(track.Voices, 1, kMaxVoices)) : 1u;
             std::vector<VoiceCandidate> candidates;
 
+            const double trackBeatSeconds = song.BeatsToSeconds(1.0);
+            const double trackLoopBeats = song.Loop ? SongEndBeats(song) : 0.0;
+            std::vector<PreparedMod> pitchMods;
+            if (!track.Drums)
+            {
+                const std::vector<double> ownOnsets = track.Modulations.empty() ? std::vector<double>{} : CollectNoteOnsets(track);
+                for (size_t mIdx = 0; mIdx < track.Modulations.size(); ++mIdx)
+                {
+                    const MusicModulator& mod = track.Modulations[mIdx];
+                    if (!mod.Bypass && mod.Target == ModTargetType::Pitch)
+                    {
+                        PreparedMod pm;
+                        pm.Mod = &mod;
+                        pm.Seed = static_cast<uint32_t>(t * 1000003u + mIdx * 7919u + 31u);
+                        if (mod.Source == ModSourceType::Heart && !mod.SidechainTrack.empty())
+                            pm.Onsets = CollectSidechainOnsets(song, mod.SidechainTrack);
+                        else if (mod.Source == ModSourceType::Envelope)
+                            pm.Onsets = ownOnsets;
+                        pitchMods.push_back(std::move(pm));
+                    }
+                }
+            }
+
             auto renderVoiceInto = [&](const Plan& plan, Instrument& instrument, AudioGraphInstance& voice, Rendered& buffer)
             {
                 const uint64_t start = plan.Start;
                 const uint64_t off = plan.Off;
                 const uint64_t last = off + static_cast<uint64_t>(settings.MaxTailSeconds * rate);
-                voice.SetParameter(instrument.Frequency, KeyToFrequency(plan.Key));
+                const bool useGlide = !track.Drums && track.GlideSeconds > 0.001f;
+                const double glideFrames = useGlide ? std::max(1.0, static_cast<double>(track.GlideSeconds) * rate) : 0.0;
+                uint64_t glideStart = start;
+                float glideFromKey = (useGlide && plan.PrevKey >= 0) ? static_cast<float>(plan.PrevKey) : static_cast<float>(plan.Key);
+                float glideToKey = static_cast<float>(plan.Key);
+                float currentKey = glideFromKey;
+
+                auto freqForKey = [](float key) { return 440.0f * std::exp2((key - 69.0f) / 12.0f); };
+                voice.SetParameter(instrument.Frequency, freqForKey(currentKey));
                 voice.SetParameter(instrument.Velocity, plan.Velocity);
                 voice.FireParameter(instrument.NoteOn, 0);
                 bool offSent = instrument.NoteOff < 0;
@@ -1506,7 +1850,40 @@ namespace NoxAudio
                 {
                     // Legato: the pitch moves to the next note's key in the block that holds its start.
                     while (glide < plan.Glides.size() && plan.Glides[glide].At < at + kAudioGraphBlockFrames)
-                        voice.SetParameter(instrument.Frequency, KeyToFrequency(plan.Glides[glide++].Key));
+                    {
+                        const float nextKey = static_cast<float>(plan.Glides[glide++].Key);
+                        if (useGlide)
+                        {
+                            glideFromKey = currentKey;
+                            glideToKey = nextKey;
+                            glideStart = at;
+                        }
+                        else
+                        {
+                            currentKey = nextKey;
+                            voice.SetParameter(instrument.Frequency, KeyToFrequency(static_cast<int32_t>(nextKey)));
+                        }
+                    }
+                    if (useGlide || !pitchMods.empty())
+                    {
+                        if (useGlide && glideFromKey != glideToKey)
+                        {
+                            const double progress = std::clamp(static_cast<double>(at - glideStart) / glideFrames, 0.0, 1.0);
+                            currentKey = glideFromKey + (glideToKey - glideFromKey) * static_cast<float>(progress);
+                        }
+                        float pitchOffset = 0.0f;
+                        if (!pitchMods.empty() && trackBeatSeconds > 0.0)
+                        {
+                            const double beat = (static_cast<double>(at) / rate) / trackBeatSeconds;
+                            for (const PreparedMod& pm : pitchMods)
+                            {
+                                const float val = EvaluateModSource(pm, beat, trackLoopBeats);
+                                const float dir = (pm.Mod->Source == ModSourceType::Heart && pm.Mod->Shape == 0) ? -val : val;
+                                pitchOffset += pm.Mod->Depth * 2.0f * dir;
+                            }
+                        }
+                        voice.SetParameter(instrument.Frequency, freqForKey(currentKey + pitchOffset));
+                    }
                     if (!offSent && off < at + kAudioGraphBlockFrames)
                     {
                         voice.FireParameter(instrument.NoteOff, static_cast<uint32_t>(off - at));

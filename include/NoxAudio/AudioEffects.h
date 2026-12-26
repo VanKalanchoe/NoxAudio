@@ -28,6 +28,14 @@ namespace NoxAudio
         Bitcrusher,
         AcousticReverb,    // Steam Audio's reverb at the listener (baked probes or traced)
         AutoPan,           // the sound moved left and right by a slow sine
+        Butter,            // warm analog tape saturation + soft-clip glue compression + lush body warmth
+        Stutter,           // BPM-synced rhythmic gate & beat-repeat slicer
+        Maximizer,         // 1-knob multiband warmth, punch, and air exciter with soft-clip maximizer
+        TapeStop,          // Vinyl and tape pitch-down brake and half-speed slicer
+        StereoShaper,      // Mid/Side stereo width & Haas micro-delay enhancer
+        Transient,         // Transient processor (attack punch & sustain body shaper)
+        Formant,           // Talking vowel formant filter morphing across A-E-I-O-U
+        Tremolo,           // BPM-synced rhythmic amplitude chop with stereo phase spread
         Count
     };
 

@@ -61,6 +61,24 @@ namespace NoxAudio
         bool operator==(const MusicFadePoint&) const = default;
     };
 
+    enum class ModSourceType : uint8_t { LFO, Heart, Envelope, Random };
+    enum class ModTargetType : uint8_t { Volume, Pan, EffectParam, Pitch };
+
+    struct MusicModulator
+    {
+        ModSourceType Source = ModSourceType::LFO;
+        ModTargetType Target = ModTargetType::Volume;
+        int Shape = 0;            // LFO: 0=Sine, 1=Tri, 2=Saw, 3=Square; Heart: 0=Pump, 1=Pulse
+        float RateBeats = 1.0f;   // BPM-synced cycle length in beats (e.g. 1.0 = 1/4 note, 0.5 = 1/8, 4.0 = 1 bar)
+        float Depth = 0.5f;       // -1.0..+1.0 modulation intensity
+        int EffectIndex = -1;     // Target effect index on this track when Target == EffectParam
+        std::string Parameter;    // Target effect parameter name (e.g. "Frequency", "Mix", "Warmth")
+        std::string SidechainTrack; // Optional track name driving Heart/Sidechain pump
+        bool Bypass = false;
+
+        bool operator==(const MusicModulator&) const = default;
+    };
+
     struct MusicTrack
     {
         std::string Name;
@@ -84,6 +102,8 @@ namespace NoxAudio
         float DuckDb = 6.0f;                        // ... by this much, and it comes back over DuckBeats: the pump of a side chain
         float DuckBeats = 0.5f;
         std::vector<MusicFadePoint> Fade;           // the gain over the song, on top of GainDb: straight lines between the points
+        std::vector<MusicModulator> Modulations;    // BPM-synced LFO / Heart / Envelope / Random modulation routes
+        float GlideSeconds = 0.0f;                  // universal portamento slide time between notes (0 = off)
         std::string Layer;                          // the stem it is part of ("": the base), MusicRenderResult::Stems
         std::vector<std::pair<std::string, std::string>> Unknown; // settings of its song file this version does not know: key, YAML
 
