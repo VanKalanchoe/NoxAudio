@@ -194,6 +194,44 @@ Tracks:
 
 void TestSoundEffects()
 {
+        // Recordings: at their own rate, from their second, the next file in each variant; written and read back.
+        {
+            const std::filesystem::path folder = std::filesystem::temp_directory_path() / "NoxAudioRecordings";
+            std::filesystem::create_directories(folder);
+            std::string error;
+            for (int f = 0; f < 2; ++f)
+            {
+                std::vector<float> tone(44100, 0.0f); // half a second of silence, then a quiet sine: 500 Hz and 1000 Hz
+                for (size_t i = 22050; i < tone.size(); ++i)
+                    tone[i] = 0.1f * std::sin(6.2831853f * (f ? 1000.0f : 500.0f) * static_cast<float>(i) / 44100.0f);
+                CHECK(NoxAudio::WriteAudioFile(folder / (f ? "b.wav" : "a.wav"), tone, 1, 44100, error)); // a recording to play is written
+            }
+            std::ofstream(folder / "Bank.nsfx") << "Sounds:\n  Two:\n    Variants: 2\n    Loudness: -12\n    Layers:\n"
+                                                   "      - { Source: Recording, File: [[a.wav, 0.5], [b.wav, 0.5]], Speed: 2, Hold: 0.1, Decay: 0.02 }\n";
+            std::vector<NoxAudio::SoundEffect> bank, again;
+            CHECK(NoxAudio::LoadSoundEffects(folder / "Bank.nsfx", bank, error) && bank.size() == 1); // a bank with recordings is read
+            auto pitchOf = [&](const NoxAudio::SoundEffect& effect)
+            {
+                NoxAudio::SoundEffectResult result;
+                if (!NoxAudio::RenderSoundEffect(effect, 48000, result, error))
+                    return 0.0f;
+                int crossings = 0;
+                for (size_t i = 481; i < 4800 && i < result.Interleaved.size(); ++i)
+                    crossings += result.Interleaved[i - 1] < 0.0f && result.Interleaved[i] >= 0.0f;
+                return static_cast<float>(crossings) / 0.09f;
+            };
+            CHECK(std::fabs(pitchOf(bank[0]) - 1000.0f) < 25.0f); // a recording at twice its speed is an octave up, from its second
+            NoxAudio::SoundEffect second = bank[0];
+            second.Variant = 1;
+            CHECK(std::fabs(pitchOf(second) - 2000.0f) < 25.0f); // the second variant takes the second recording
+            CHECK((NoxAudio::ParseSoundEffects(NoxAudio::SoundEffectText(bank), again, error) && again[0].Layers[0].Files.size() == 2 &&
+                      again[0].Layers[0].Files[1].Path == "b.wav" && again[0].Layers[0].Files[1].From == 0.5f && again[0].Layers[0].Speed == 2.0f)); // written and read back
+            second.Layers[0].Files = { { "missing.wav", 0.0f } };
+            NoxAudio::SoundEffectResult none;
+            CHECK(!NoxAudio::RenderSoundEffect(second, 48000, none, error) && error.find("missing.wav") != std::string::npos); // a recording that is not there is named
+            std::filesystem::remove_all(folder);
+        }
+
     std::string error;
     for (const std::string& preset : SoundEffectPresetNames())
         for (uint32_t seed = 1; seed <= 2; ++seed)

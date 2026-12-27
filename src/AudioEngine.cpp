@@ -2241,6 +2241,7 @@ namespace NoxAudio
         // among them, so its response is not reset).
         void UpdateReflections(State& state, float metersPerUnit)
         {
+            NOXAUDIO_PROFILE_SCOPE("Audio Reflections Update");
             const glm::quat& q = state.ListenerOrientation;
             const glm::vec3 right = q * glm::vec3(1.0f, 0.0f, 0.0f), up = q * glm::vec3(0.0f, 1.0f, 0.0f), ahead = q * glm::vec3(0.0f, 0.0f, -1.0f);
             Command basis;

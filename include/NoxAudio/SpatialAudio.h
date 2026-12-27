@@ -33,7 +33,11 @@ namespace NoxAudio
         static void RemoveInstance(uint64_t key);
         static void ClearInstances();
         static void SetMeshInstance(uint64_t key, std::shared_ptr<const AcousticMesh> mesh, const glm::dmat4& world);
+        // Once a frame. Meshes and scenes are built on a worker thread; until that is done the sounds are traced through the scene as it
+        // was (a moment ago, or without what is still built).
         static void UpdateScene(const glm::dvec3& listener);
+        // Waits until everything placed so far is in the scene (tests, tools; not in a game's frame).
+        static void FinishScene();
         struct SceneStats
         {
             uint32_t Instances = 0;

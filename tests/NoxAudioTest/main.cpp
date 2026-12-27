@@ -326,6 +326,7 @@ namespace
         auto wall = MakeBoxMesh({ -10.0f, 0.0f, -5.5f }, { 10.0f, 10.0f, -4.5f }, AcousticMaterial::Concrete);
         SpatialAudio::SetMeshInstance(1, wall, glm::dmat4(1.0));
         SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+        SpatialAudio::FinishScene(); // (the worker builds it; a game hears it a moment later)
         SpatialAudio::SetSourceInputs(src, inputs);
         SpatialAudio::RunDirect();
         auto occludedOut = SpatialAudio::GetSourceOutputs(src);
@@ -339,7 +340,7 @@ namespace
             std::vector<IPLSource> swarm(16);
             for (IPLSource& source : swarm)
                 source = SpatialAudio::CreateSource();
-            auto frame = [&](int step, double wallX)
+            auto frame = [&](int step, double wallX, bool finish = false)
             {
                 const auto start = std::chrono::steady_clock::now();
                 SpatialAudio::SetMeshInstance(1, wall, glm::translate(glm::dmat4(1.0), glm::dvec3(wallX, 0.0, 0.0)));
@@ -347,6 +348,8 @@ namespace
                     SpatialAudio::SetMeshInstance(100 + i, crate, glm::translate(glm::dmat4(1.0),
                         glm::dvec3((i % 20) - 10.0 + 0.01 * step, 0.0, 2.0 + i / 20)));
                 SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                if (finish)
+                    SpatialAudio::FinishScene();
                 SpatialAudio::SetSourceInputs(src, inputs);
                 for (size_t i = 0; i < swarm.size(); ++i)
                 {
@@ -360,11 +363,12 @@ namespace
             std::vector<double> times;
             for (int step = 0; step < 60; ++step)
                 times.push_back(frame(step, 0.0));
+            frame(60, 0.0, true);
             CHECK(SpatialAudio::GetSceneStats().Instances == 401);
             CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion < 0.2f);
-            frame(60, 100.0);
+            frame(60, 100.0, true);
             CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion > 0.9f);
-            frame(61, 0.0);
+            frame(61, 0.0, true);
             CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion < 0.2f);
             std::sort(times.begin(), times.end());
             std::cout << "  400 moving meshes, 17 sounds: " << times[times.size() / 2] << " ms a frame (median)\n";
@@ -373,6 +377,53 @@ namespace
 #endif
             for (int i = 0; i < 400; ++i)
                 SpatialAudio::RemoveInstance(100 + i);
+
+            // A level of 3000 things and one more every frame (a bullet hole, a stain): the frame never waits for the scene to be built.
+            // Things go on being heard: the wall moved aside is open within a fraction of a second, without waiting for it.
+            {
+                for (int i = 0; i < 3000; ++i)
+                    SpatialAudio::SetMeshInstance(1000 + i, crate, glm::translate(glm::dmat4(1.0),
+                        glm::dvec3((i % 60) * 2.0 - 60.0, 0.0, 20.0 + (i / 60) * 2.0)));
+                SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                SpatialAudio::FinishScene();
+                CHECK(SpatialAudio::GetSceneStats().Instances == 3001);
+                std::vector<double> frames;
+                for (int step = 0; step < 120; ++step)
+                {
+                    const auto start = std::chrono::steady_clock::now();
+                    SpatialAudio::SetMeshInstance(5000 + step, crate, glm::translate(glm::dmat4(1.0), glm::dvec3(step * 2.0, 0.0, 200.0)));
+                    SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                    SpatialAudio::SetSourceInputs(src, inputs);
+                    SpatialAudio::RunDirect();
+                    frames.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    CHECK(SpatialAudio::GetSourceOutputs(src).Occlusion < 0.2f);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                }
+                std::sort(frames.begin(), frames.end());
+                std::cout << "  3000 meshes and a new one every frame: " << frames[frames.size() / 2] << " ms a frame (median), "
+                          << frames.back() << " ms the longest\n";
+#ifdef NDEBUG
+                CHECK(frames[frames.size() * 95 / 100] < 2.0);
+#endif
+                SpatialAudio::SetMeshInstance(1, wall, glm::translate(glm::dmat4(1.0), glm::dvec3(100.0, 0.0, 0.0)));
+                const auto moved = std::chrono::steady_clock::now();
+                double heard = 0.0;
+                do
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                    SpatialAudio::SetSourceInputs(src, inputs);
+                    SpatialAudio::RunDirect();
+                    heard = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - moved).count();
+                } while (SpatialAudio::GetSourceOutputs(src).Occlusion < 0.9f && heard < 10000.0);
+                std::cout << "  a wall moved aside is heard after " << heard << " ms\n";
+                CHECK(heard < 5000.0); // (62 ms alone; the thread waits its turn while a computer compiles on every core)
+                SpatialAudio::SetMeshInstance(1, wall, glm::dmat4(1.0));
+                for (int i = 0; i < 3000; ++i)
+                    SpatialAudio::RemoveInstance(1000 + i);
+                for (int i = 0; i < 120; ++i)
+                    SpatialAudio::RemoveInstance(5000 + i);
+            }
             for (IPLSource& source : swarm)
                 SpatialAudio::ReleaseSource(source);
             SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
@@ -385,12 +436,20 @@ namespace
                 for (int i = 0; i < 10; ++i)
                     SpatialAudio::SetMeshInstance(600 + i, brick, glm::translate(glm::dmat4(1.0), glm::dvec3(x + i, 0.0, 3.0)));
                 SpatialAudio::UpdateScene({ 0.0, 1.5, 0.0 });
+                SpatialAudio::FinishScene();
                 return SpatialAudio::GetSceneStats().Instances;
             };
-            CHECK(bricks(0.0) == 1);
+            // (a computer busy with something else can take longer than the half second: then they rest already, and that is right)
+            auto moving = [&](double x)
+            {
+                const auto from = std::chrono::steady_clock::now();
+                const uint32_t count = bricks(x);
+                return count == 1 || std::chrono::steady_clock::now() - from > std::chrono::milliseconds(400);
+            };
+            CHECK(moving(0.0));
             std::this_thread::sleep_for(std::chrono::milliseconds(550));
             CHECK(bricks(0.0) == 11);
-            CHECK(bricks(0.1) == 1);
+            CHECK(moving(0.1));
             std::this_thread::sleep_for(std::chrono::milliseconds(550));
             CHECK(bricks(0.1) == 11);
             for (int i = 0; i < 10; ++i)

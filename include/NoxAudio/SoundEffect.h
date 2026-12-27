@@ -1,6 +1,6 @@
 #pragma once
 
-// Sound effects made from nothing: layers of oscillators, noise, grains and struck modes, each with its own pitch, envelope, filter
+// Sound effects made in layers: oscillators, noise, grains, struck modes and recordings, each with its own pitch, envelope, filter
 // and dirt, mixed, given a room and brought to one loudness. The same sound renders the same on every machine (Seed). Written by hand
 // as text (.nsfx, YAML), made by MakeSoundEffect ("Coin", "Explosion" ...) and varied by MutateSoundEffect.
 //
@@ -12,6 +12,10 @@
 //         - { Source: Noise, Volume: -6, Decay: 0.08, Filter: LowPass, Cutoff: 4000, EndCutoff: 600 }
 //     HeavyHit: { Like: Hit, Pitch: -5, Variants: 3 }        # a sound of the bank to start from; three files HeavyHit1 .. 3
 //     Coin: { Preset: Coin, Seed: 7, Loudness: -20 }
+//     Door:                                                   # recordings, by their path from the .nsfx file
+//       Variants: 2                                           # the first variant takes the first file, the second the next one
+//       Layers:
+//         - { Source: Recording, File: [Recorded/slam_01.ogg, [Recorded/takes.wav, 4.42]], Speed: 0.8, Hold: 0.2, Decay: 0.4 }
 
 #include <cstdint>
 #include <filesystem>
@@ -31,7 +35,8 @@ namespace NoxAudio
         Noise, PinkNoise, BrownNoise, // white, -3 dB and -6 dB an octave
         Metal,  // six squares at ratios no scale holds: cymbals, chains, blades
         Grains, // many short chirps at random times (Density, GrainTime ...): water, fire, rain, gravel, sparkle
-        Modes   // struck: a sine per entry of Modes, each dying at its own pace: wood, stone, glass, bells
+        Modes,  // struck: a sine per entry of Modes, each dying at its own pace: wood, stone, glass, bells
+        Recording // a sound file (Files), its loudest sample in the part that plays at 0 dB
     };
     enum class SoundFilter : uint8_t { None, LowPass, HighPass, BandPass };
 
@@ -46,6 +51,12 @@ namespace NoxAudio
         float Frequency = 800.0f;
         float Q = 6.0f;
         float Db = 0.0f;
+    };
+
+    struct SoundFile
+    {
+        std::string Path;    // from the folder of the .nsfx file (SoundEffect::Folder), or a full one
+        float From = 0.0f;   // seconds into it
     };
 
     // Times in seconds, frequencies in Hz. An End... value is reached SlideTime (CutoffTime) after the start, moving evenly in octaves.
@@ -90,6 +101,9 @@ namespace NoxAudio
         float GrainSpread = 12.0f;   // ... semitones around Frequency they lie
         float GrainNoise = 0.0f;     // 0 sine .. 1 a burst of noise
         std::vector<SoundMode> Modes;
+
+        std::vector<SoundFile> Files; // Recording: one of them plays, the next one in each variant ("File" in a .nsfx: a path, or a list)
+        float Speed = 1.0f;           // ... this much faster and higher
     };
 
     struct SoundEffect
@@ -105,6 +119,8 @@ namespace NoxAudio
         float Loudness = -16.0f;  // LUFS of its loudest 100 ms
         float Ceiling = -1.0f;    // dBFS
         int32_t Variants = 1;     // how many files a bank renders of it, each a little different
+        uint32_t Variant = 0;     // which of them this is (MutateSoundEffect sets it): picks the recording
+        std::filesystem::path Folder; // where the paths of its recordings start (LoadSoundEffects: the file's folder)
         std::vector<SoundLayer> Layers;
         float ReverbDb = AudioDSP::kSilenceDb; // how much of it goes to a Reverb effect with these parameters
         std::vector<std::pair<std::string, float>> Reverb;

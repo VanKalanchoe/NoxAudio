@@ -15,6 +15,7 @@
 #include "AudioNodeHelpers.h"
 #include "MixInternal.h"
 #include "NoxAudio/AudioAnalysis.h"
+#include "NoxAudio/AudioClip.h"
 #include "NoxAudio/AudioEffects.h"
 
 namespace NoxAudio
@@ -50,6 +51,7 @@ namespace NoxAudio
             { "TremoloDepth", &SoundLayer::TremoloDepth, Vary::Unit, 0, 1 }, { "Density", &SoundLayer::Density, Vary::Ratio, 0, 5000 },
             { "GrainTime", &SoundLayer::GrainTime, Vary::Ratio, 0.0005f, 10 }, { "GrainRise", &SoundLayer::GrainRise, Vary::Ratio, -60, 60 },
             { "GrainSpread", &SoundLayer::GrainSpread, Vary::Ratio, 0, 96 }, { "GrainNoise", &SoundLayer::GrainNoise, Vary::Unit, 0, 1 },
+            { "Speed", &SoundLayer::Speed, Vary::Ratio, 0.05f, 20 },
         };
         struct IntField { const char* Name; int32_t SoundLayer::* Member; int32_t Min, Max; };
         constexpr IntField kLayerInts[] = { { "Voices", &SoundLayer::Voices, 1, 16 }, { "Repeat", &SoundLayer::Repeat, 1, 200 } };
@@ -60,7 +62,7 @@ namespace NoxAudio
             { "Pitch", &SoundEffect::Pitch, -60, 60 }, { "Speed", &SoundEffect::Speed, 0.05f, 20 }, { "Length", &SoundEffect::Length, 0, 600 },
             { "LoopBlend", &SoundEffect::LoopBlend, 0, 30 }, { "Loudness", &SoundEffect::Loudness, -70, 0 }, { "Ceiling", &SoundEffect::Ceiling, -40, 0 }
         };
-        constexpr const char* kSources[] = { "Sine", "Triangle", "Saw", "Square", "Noise", "PinkNoise", "BrownNoise", "Metal", "Grains", "Modes" };
+        constexpr const char* kSources[] = { "Sine", "Triangle", "Saw", "Square", "Noise", "PinkNoise", "BrownNoise", "Metal", "Grains", "Modes", "Recording" };
         constexpr const char* kFilters[] = { "None", "LowPass", "HighPass", "BandPass" };
 
         float Wrap(float phase) { return phase - std::floor(phase); }
@@ -147,8 +149,64 @@ namespace NoxAudio
             return value;
         }
 
+        // The recording a layer plays: stereo at its own rate, from where it starts.
+        struct Take
+        {
+            std::vector<float> Samples; // two a frame
+            float Rate = 48000.0f;
+            size_t Frames() const { return Samples.size() / 2; }
+            // Between its samples by Catmull-Rom (a recording has little near its Nyquist).
+            float At(double frame, size_t channel) const
+            {
+                const auto i = static_cast<ptrdiff_t>(frame);
+                const float t = static_cast<float>(frame - static_cast<double>(i));
+                auto get = [&](ptrdiff_t at) { return at >= 0 && at < static_cast<ptrdiff_t>(Frames()) ? Samples[static_cast<size_t>(at) * 2 + channel] : 0.0f; };
+                const float a = get(i - 1), b = get(i), c = get(i + 1), d = get(i + 2);
+                return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
+            }
+        };
+        bool LoadTake(const SoundEffect& effect, const SoundLayer& layer, float pitch, Take& out, std::string& outError)
+        {
+            const SoundFile& file = layer.Files[effect.Variant % layer.Files.size()];
+            // (without its ../..: Windows opens at most 260 letters)
+            const std::filesystem::path path = std::filesystem::absolute(effect.Folder / std::filesystem::path(std::u8string(file.Path.begin(), file.Path.end()))).lexically_normal();
+            const Ref<AudioClip> clip = AudioClip::Load(path, AudioLoadType::DecompressOnLoad);
+            if (!clip || clip->GetSamples().empty() || clip->GetChannels() < 1)
+            {
+                outError = "The recording " + file.Path + " cannot be read.";
+                return false;
+            }
+            const std::vector<float>& in = clip->GetSamples();
+            const size_t channels = clip->GetChannels(), frames = in.size() / channels;
+            out.Rate = static_cast<float>(clip->GetSampleRate());
+            const size_t from = static_cast<size_t>(file.From * out.Rate);
+            if (from >= frames)
+            {
+                outError = "The recording " + file.Path + " ends before second " + std::to_string(file.From) + ".";
+                return false;
+            }
+            const size_t count = layer.Sustained ? frames - from : std::min(frames - from, static_cast<size_t>((LayerHitSeconds(layer) * 1.05f + 0.01f) * out.Rate * layer.Speed * pitch) + 4);
+            out.Samples.resize(count * 2);
+            float peak = 0.0f;
+            for (size_t i = 0; i < count; ++i)
+                for (size_t c = 0; c < 2; ++c)
+                {
+                    const float value = in[(from + i) * channels + std::min(c, channels - 1)];
+                    out.Samples[i * 2 + c] = value;
+                    peak = std::max(peak, std::fabs(value));
+                }
+            if (peak < 1e-5f)
+            {
+                outError = "The recording " + file.Path + " is silent there.";
+                return false;
+            }
+            for (float& sample : out.Samples)
+                sample /= peak;
+            return true;
+        }
+
         // One hit of a layer into `out` (stereo at `rate`), from frame `first`.
-        void RenderHit(const SoundLayer& layer, float pitch, float gain, float width, uint32_t seed, float rate, size_t first, std::vector<float>& out)
+        void RenderHit(const SoundLayer& layer, const Take& take, float pitch, float gain, float width, uint32_t seed, float rate, size_t first, std::vector<float>& out)
         {
             const size_t total = out.size() / 2;
             if (first >= total)
@@ -199,6 +257,7 @@ namespace NoxAudio
                 }
             }
             size_t nextGrain = 0;
+            double takeAt = 0.0;
             const float grainFall = std::exp(-kNepers60 / std::max(layer.GrainTime * rate, 1.0f));
             const float grainRise = std::exp2(layer.GrainRise / 12.0f / std::max(layer.GrainTime * rate, 1.0f));
 
@@ -260,6 +319,15 @@ namespace NoxAudio
                     }
                     else
                         l = r = common;
+                }
+                else if (layer.Source == SoundSource::Recording)
+                {
+                    l = take.At(takeAt, 0);
+                    r = take.At(takeAt, 1);
+                    const float middle = 0.5f * (l + r);
+                    l = middle + (l - middle) * width;
+                    r = middle + (r - middle) * width;
+                    takeAt += static_cast<double>(layer.Speed * pitch * (semitones != 0.0f ? std::exp2(semitones / 12.0f) : 1.0f) * take.Rate / rate);
                 }
                 else if (layer.Source == SoundSource::Metal)
                 {
@@ -498,11 +566,19 @@ namespace NoxAudio
             Random rng;
             rng.Seed((effect.Seed * 7919u + static_cast<uint32_t>(index) * 104729u + 13u) * 2654435761u);
             rng.Next();
+            Take take;
+            if (layer.Source == SoundSource::Recording && layer.Files.empty())
+            {
+                outError = "The source Recording needs its File.";
+                return false;
+            }
+            if (layer.Source == SoundSource::Recording && !LoadTake(effect, layer, pitch * std::exp2(std::max(layer.RepeatPitch, 0.0f) * static_cast<float>(layer.Repeat - 1) / 12.0f), take, outError))
+                return false;
             for (int32_t hit = 0; hit < layer.Repeat; ++hit)
             {
                 const float jitter = hit > 0 ? layer.RepeatJitter * 0.5f * rng.Bipolar() : 0.0f;
                 const float at = layer.Start + layer.RepeatTime * (static_cast<float>(hit) + jitter);
-                RenderHit(layer, pitch * std::exp2(layer.RepeatPitch * static_cast<float>(hit) / 12.0f),
+                RenderHit(layer, take, pitch * std::exp2(layer.RepeatPitch * static_cast<float>(hit) / 12.0f),
                           AudioDSP::DbToGain(layer.Volume) * AudioDSP::DbToLinear(layer.RepeatDb * static_cast<float>(hit)), width, rng.Next(), rate,
                           static_cast<size_t>(std::max(at, 0.0f) * rate), high);
             }
@@ -909,6 +985,7 @@ namespace NoxAudio
     {
         SoundEffect out = effect;
         out.Seed = effect.Seed * 31u + seed;
+        out.Variant = effect.Variant + seed;
         Dice dice(seed * 7919u + effect.Seed);
         // One change of pitch and speed for the whole sound (its layers belong together), then each number a little on its own.
         out.Pitch += dice(-12.0f, 12.0f) * amount;
@@ -923,7 +1000,7 @@ namespace NoxAudio
                     continue; // (off stays off)
                 switch (field.How)
                 {
-                case Vary::Ratio: value *= std::exp2(by * (field.Member == &SoundLayer::Frequency || field.Member == &SoundLayer::EndFrequency ? 0.25f : 1.0f)); break;
+                case Vary::Ratio: value *= std::exp2(by * (field.Member == &SoundLayer::Frequency || field.Member == &SoundLayer::EndFrequency || field.Member == &SoundLayer::Speed ? 0.25f : 1.0f)); break;
                 case Vary::Decibels: value += by * 12.0f; break;
                 case Vary::Unit: value += by * 0.5f; break;
                 case Vary::No: break;
@@ -987,6 +1064,23 @@ namespace NoxAudio
                     layer.Filter = GetName<SoundFilter>(value, kFilters, at);
                 else if (key == "Arpeggio")
                     layer.Arpeggio = Get<std::vector<float>>(value, at);
+                else if (key == "File")
+                {
+                    layer.Files.clear();
+                    // a.wav   or   [a.wav, b.wav, [takes.wav, 4.42]] with the second it starts at
+                    if (!value.IsSequence())
+                        layer.Files.push_back({ Get<std::string>(value, at), 0.0f });
+                    else
+                        for (const YAML::Node& item : value)
+                        {
+                            if (item.IsSequence() && item.size() != 2)
+                                Fail(at, "a recording is its path, or [path, seconds]");
+                            if (item.IsSequence())
+                                layer.Files.push_back({ Get<std::string>(item[0], at), GetNumber(item[1], 0, 36000, at) });
+                            else
+                                layer.Files.push_back({ Get<std::string>(item, at), 0.0f });
+                        }
+                }
                 else if (key == "Modes" || key == "Formants")
                 {
                     layer.Modes.clear();
@@ -1032,6 +1126,8 @@ namespace NoxAudio
             }
             if (layer.Source == SoundSource::Modes && layer.Modes.empty())
                 Fail(where, "the source Modes needs its Modes list");
+            if (layer.Source == SoundSource::Recording && layer.Files.empty())
+                Fail(where, "the source Recording needs its File");
         }
 
         std::vector<std::pair<std::string, float>> ReadParameters(const YAML::Node& map, AudioEffectType type, const std::string& where)
@@ -1208,6 +1304,8 @@ namespace NoxAudio
         }
         if (outEffects.size() == 1 && outEffects[0].Name.empty())
             outEffects[0].Name = path.stem().string();
+        for (SoundEffect& effect : outEffects)
+            effect.Folder = path.parent_path();
         return true;
     }
 
@@ -1275,6 +1373,16 @@ namespace NoxAudio
                         out << FloatText(value);
                     out << YAML::EndSeq;
                 };
+                if (!layer.Files.empty())
+                {
+                    out << YAML::Key << "File" << YAML::Value << YAML::BeginSeq;
+                    for (const SoundFile& file : layer.Files)
+                        if (file.From > 0.0f)
+                            out << YAML::BeginSeq << file.Path << FloatText(file.From) << YAML::EndSeq;
+                        else
+                            out << file.Path;
+                    out << YAML::EndSeq;
+                }
                 if (!layer.Arpeggio.empty())
                 {
                     out << YAML::Key << "Arpeggio" << YAML::Value << YAML::BeginSeq;
