@@ -12,6 +12,16 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "AudioLogInternal.h"
 #include "NoxAudio/AudioHooks.h"
 
@@ -493,6 +503,15 @@ namespace NoxAudio
     {
         if (s_State)
             return true;
+#ifdef _WIN32
+        // A program may load phonon.dll when it is first used (/DELAYLOAD) and leave it out: a call into it would then end the program.
+        static const bool library = GetModuleHandleW(L"phonon.dll") || LoadLibraryW(L"phonon.dll");
+        if (!library)
+        {
+            NOXAUDIO_INFO("Steam Audio is not part of this program: 3D sounds are panned without HRTF or occlusion");
+            return false;
+        }
+#endif
         auto state = std::make_unique<State>();
         state->SampleRate = sampleRate;
         state->FrameSize = frameSize;
